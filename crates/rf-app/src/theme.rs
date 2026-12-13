@@ -234,6 +234,10 @@ impl Palette {
         if crate::settings::solid_backdrop() {
             // "Solid" material: Windows 11's plain window color instead of Mica
             p.window_bg = if p.dark { hex(0x202020) } else { hex(0xF3F3F3) };
+        } else if cfg!(target_os = "linux") {
+            // Mica is a nearly opaque tint made from the wallpaper; a Linux blur is the live screen behind, sharp colours and all.
+            // A stronger wash of the same colour brings it close to Mica's quiet tone.
+            p.window_bg.a = p.window_bg.a.max(if p.dark { 0.82 } else { 0.78 });
         }
         // the user's theme folder: its colours over these (issues 93 and 94)
         crate::themes::apply(&mut p);
@@ -307,6 +311,12 @@ fn apply_explorer_light(p: &mut Palette, window_active: bool, material: bool) {
 /// issue 24). There the palette paints the window itself (`settings::solid_backdrop`), and asking for "none" also switches off a
 /// blur-behind that an earlier choice may have left on the window. A see-through window (glass, an overlay) stays what it is.
 pub fn window_material(wanted: WindowBackgroundAppearance) -> WindowBackgroundAppearance {
+    // Linux has no Mica: its nearest is a blur behind a see-through window (KDE's blur, Hyprland's), which the palette tints
+    #[cfg(target_os = "linux")]
+    let wanted = match wanted {
+        WindowBackgroundAppearance::MicaBackdrop | WindowBackgroundAppearance::MicaAltBackdrop => WindowBackgroundAppearance::Blurred,
+        w => w,
+    };
     match wanted {
         WindowBackgroundAppearance::Transparent | WindowBackgroundAppearance::Opaque => wanted,
         _ if crate::settings::materials_available() => wanted,
@@ -342,7 +352,8 @@ pub fn cleartype_popup_fill(p: &Palette) -> Option<Hsla> {
 /// is the chosen material (`settings::main_window_only`, issue 78). Popups never ask this.
 pub fn main_window_material(wanted: WindowBackgroundAppearance) -> WindowBackgroundAppearance {
     match wanted {
-        WindowBackgroundAppearance::Blurred if !crate::settings::materials_available() => WindowBackgroundAppearance::Blurred,
+        // (Windows 10's old blur-behind; Linux has no such second tier)
+        WindowBackgroundAppearance::Blurred if !crate::settings::materials_available() && cfg!(windows) => WindowBackgroundAppearance::Blurred,
         _ => window_material(wanted),
     }
 }
@@ -588,4 +599,46 @@ mod tests {
 /// coordinates are its display's, so that display is the one that reads them right.
 pub fn popup_display(owner: &Window, cx: &App) -> Option<DisplayId> {
     owner.display(cx).map(|d| d.id())
+}
+
+/// The options of a window that draws its own title bar (`TitleBar`). On Linux it also asks for client-side decorations, so the
+/// window has rustyfiles' own title bar with its minimize, maximize and close buttons, as on Windows, instead of the desktop's
+/// frame above it (GPUI's default there).
+pub fn titlebar_window_options() -> WindowOptions {
+    let o = gpui_kit::component::TitleBar::window_options();
+    #[cfg(target_os = "linux")]
+    let o = WindowOptions { window_decorations: Some(WindowDecorations::Client), ..o };
+    o
+}
+
+/// The interface's typeface on Linux: Segoe UI as on Windows when it is installed (it is not free to ship), else Selawik, Microsoft's
+/// open (SIL OFL) stand-in drawn to Segoe UI's measures, which rustyfiles carries (`assets/fonts/selawik`).
+#[cfg(target_os = "linux")]
+pub fn linux_ui_font(cx: &mut App) -> &'static str {
+    static LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static SELAWIK: &[&[u8]] = &[
+        include_bytes!("../assets/fonts/selawik/selawk.ttf"),
+        include_bytes!("../assets/fonts/selawik/selawksl.ttf"),
+        include_bytes!("../assets/fonts/selawik/selawkl.ttf"),
+        include_bytes!("../assets/fonts/selawik/selawksb.ttf"),
+        include_bytes!("../assets/fonts/selawik/selawkb.ttf"),
+    ];
+    let names = cx.text_system().all_font_names();
+    for want in ["Segoe UI Variable Text", "Segoe UI"] {
+        if names.iter().any(|n| n == want) {
+            return want;
+        }
+    }
+    if !LOADED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        && let Err(e) = cx.text_system().add_fonts(SELAWIK.iter().map(|b| std::borrow::Cow::Borrowed(*b)).collect())
+    {
+        log::warn!("Selawik: {e:#}");
+    }
+    "Selawik"
+}
+
+/// (Only Linux asks; Windows has Segoe UI.)
+#[cfg(not(target_os = "linux"))]
+pub fn linux_ui_font(_cx: &mut App) -> &'static str {
+    "Segoe UI"
 }

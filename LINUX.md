@@ -46,12 +46,33 @@ another folder, the drive list. The rest below is wired up and unit-tested but n
   or konsole, gnome-terminal, kgx, xfce4-terminal, alacritty, kitty, foot, wezterm, ghostty, xterm)
 - Archives, SFTP, picture conversion, the interface language from `LANG`
 
+## Look
+
+The Linux build is set up to look like the Windows app:
+
+- **Title bar:** rustyfiles draws its own title bar with tabs and minimize, maximize and close, like on Windows,
+  instead of the desktop's frame. On X11 this needs a compositor and a window manager that allows it (KWin does);
+  otherwise you get the desktop's normal frame.
+- **Glass:** on KDE Plasma (Wayland) the window is see-through with the desktop blurred behind it, the closest thing to
+  Windows' Mica. On Hyprland it is see-through and Hyprland blurs it if blur is on in your Hyprland config. Elsewhere the
+  window is solid. Force it with `RUSTYFILES_BACKDROP=1` (glass) or `RUSTYFILES_BACKDROP=0` (solid).
+- **Font:** if Segoe UI (or Segoe UI Variable) is installed, it is used. If not, the app uses Selawik, Microsoft's free
+  look-alike of Segoe UI, which ships inside the app (`crates/rf-app/assets/fonts/selawik`, SIL Open Font License,
+  Latin letters only). A font you pick in Settings still wins.
+- **Icons:** file and folder icons come from your desktop's icon theme (Breeze on Plasma, otherwise your GTK theme,
+  then Papirus, Adwaita, Yaru or hicolor). For yellow folders like Windows, install `papirus-icon-theme` and (from the AUR)
+  `papirus-folders` and run `papirus-folders -C yellow --theme Papirus`, then pick Papirus in your system settings.
+  You can also choose another installed theme in rustyfiles' Settings.
+
+What can't match exactly: the Windows shell's own file icons, real Mica (it tints by the wallpaper, Linux blur doesn't),
+rounded window corners, and the Windows accent color.
+
 ## Not on Linux yet (stubbed or hidden)
 
 - Windows shell parts: the Dock and taskbar replacement, desktop, HyperGlass, "default file manager", Explorer catching,
   start with Windows, Windows registry features, the administrator helper
 - Video playback and video thumbnails, audio/video conversion, SVG and PDF rendering, OCR, the snipping tool
-- File-type icons from the system theme (generic icons are shown), disk usage and duplicate finder, eject,
+- Disk usage and duplicate finder, eject,
   drag-out to other apps, file hashing from the preview pane
 - Auto-update (Velopack) does nothing on Linux; update by pulling and rebuilding
 

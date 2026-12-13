@@ -1848,7 +1848,22 @@ pub mod organize {
 pub mod osver {
     pub const SYSTEM_BACKDROP_BUILD: u32 = 22621;
     pub fn build() -> u32 { 0 }
-    pub fn system_backdrops() -> bool { false }
+    /// Whether windows can be see-through with a blur behind them, as Windows 11's Mica: KDE Plasma (its blur protocol, which GPUI
+    /// asks for) and Hyprland (it blurs see-through windows itself) on Wayland. `RUSTYFILES_BACKDROP=1` turns it on anywhere a
+    /// compositor blurs, `=0` off. Elsewhere windows stay opaque, as the "Solid" material.
+    pub fn system_backdrops() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| {
+            match std::env::var("RUSTYFILES_BACKDROP").ok().as_deref() {
+                Some("1") => return true,
+                Some("0") => return false,
+                _ => {}
+            }
+            let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+            let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_ascii_lowercase();
+            wayland && (desktop.contains("kde") || desktop.contains("hyprland"))
+        })
+    }
     pub fn has_system_backdrops(_build: u32) -> bool { false }
 }
 

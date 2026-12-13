@@ -392,7 +392,7 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
         display_id: display,
         window_min_size: Some(size(px(640.), px(400.))),
         window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
-        ..gpui_kit::component::TitleBar::window_options()
+        ..crate::theme::titlebar_window_options()
     };
     // the folders open in rustyfiles' own windows come along as tabs (issue 226), after the one the dialog starts in
     let start_path = start.path().map(Path::to_path_buf);

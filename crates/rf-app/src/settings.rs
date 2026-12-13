@@ -2215,7 +2215,8 @@ pub fn command_bar_height() -> u8 {
 }
 
 pub fn solid_backdrop() -> bool {
-    SOLID.load(Ordering::Relaxed) || (!materials_available() && !MAIN_ONLY.load(Ordering::Relaxed))
+    SOLID.load(Ordering::Relaxed)
+        || (!materials_available() && (!MAIN_ONLY.load(Ordering::Relaxed) || cfg!(target_os = "linux")))
 }
 
 /// The materials a Windows without Windows 11's materials (Windows 10) still gives the MAIN window: Acrylic, as the old blur behind
@@ -2333,13 +2334,20 @@ fn set_effective_dark(dark: bool) {
 pub fn icon_theme() -> IconThemePref {
     match ICON_THEME.load(Ordering::Relaxed) {
         2 => IconThemePref::Freedesktop,
+        // there is no Windows shell to ask on Linux: "Windows" icons are the desktop's own icon theme
+        _ if cfg!(target_os = "linux") => IconThemePref::Freedesktop,
         _ => IconThemePref::Windows,
     }
 }
 
 /// The selected freedesktop pack's folder name.
 pub fn icon_theme_pack() -> String {
-    ICON_PACK.get_or_init(|| parking_lot::RwLock::new(String::new())).read().clone()
+    let chosen = ICON_PACK.get_or_init(|| parking_lot::RwLock::new(String::new())).read().clone();
+    #[cfg(target_os = "linux")]
+    if chosen.is_empty() || ICON_THEME.load(Ordering::Relaxed) != 2 {
+        return crate::icon_theme::desktop_theme();
+    }
+    chosen
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -2769,6 +2777,9 @@ pub fn apply_component_theme(cx: &mut App) {
     };
     if let Some(f) = cx.global::<Settings>().font.clone() {
         Theme::update(cx, |t| t.font_family = f.into());
+    } else if cfg!(target_os = "linux") {
+        let family = crate::theme::linux_ui_font(cx);
+        Theme::update(cx, |t| t.font_family = family.into());
     } else if explorer_font {
         // with Explorer's measures, its typeface too: the classic File Explorer writes in Segoe UI, not in Windows 11's Segoe UI
         // Variable (other shapes, side by side)
@@ -2781,13 +2792,13 @@ pub fn apply_component_theme(cx: &mut App) {
 /// Rasterize the common pack icons before the next paint. A new pack (or a new light/dark variant)
 /// would otherwise make the first folder render parse every SVG on the UI thread.
 pub fn prewarm_icon_pack(cx: &mut App) {
-    let s = cx.global::<Settings>();
-    if s.icon_theme != IconThemePref::Freedesktop || s.icon_theme_pack.is_empty() {
+    let _ = cx.global::<Settings>();
+    let pack = icon_theme_pack();
+    if icon_theme() != IconThemePref::Freedesktop || pack.is_empty() {
         return;
     }
     // COM known-folder lookups happen once here, before rows ask for their icon names.
     crate::icon_theme::prewarm_known_folders();
-    let pack = s.icon_theme_pack.clone();
     cx.spawn(async move |cx| {
         cx.background_executor().spawn(async move { crate::icon_theme::prewarm(&pack) }).await;
         cx.update(|cx| cx.refresh_windows());

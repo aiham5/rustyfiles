@@ -93,7 +93,15 @@ pub fn available_packs() -> Vec<String> {
     if let Some((_, packs)) = cache.as_ref() {
         return packs.clone();
     }
-    let packs = available_packs_in(themes_dir());
+    let mut packs: Vec<String> = Vec::new();
+    for root in search_roots() {
+        for p in available_packs_in(Some(root)) {
+            if !packs.contains(&p) {
+                packs.push(p);
+            }
+        }
+    }
+    packs.sort();
     *cache = Some((None, packs.clone()));
     packs
 }
@@ -190,7 +198,71 @@ fn effective_pack(pack: &str) -> String {
 
 /// A pack name is a single folder name, never a path: a setting from an old config cannot escape `icon-themes`.
 fn pack_root(name: &str) -> Option<PathBuf> {
-    pack_root_in(themes_dir(), name)
+    search_roots().into_iter().find_map(|root| pack_root_in(Some(root), name))
+}
+
+/// Where packs are looked for: rustyfiles' own `icon-themes`, and on Linux the desktop's icon folders as well (`~/.local/share/icons`,
+/// `~/.icons`, each `$XDG_DATA_DIRS/icons`, by the freedesktop icon theme spec), first found wins.
+fn search_roots() -> Vec<PathBuf> {
+    #[allow(unused_mut)]
+    let mut roots: Vec<PathBuf> = themes_dir().into_iter().collect();
+    #[cfg(target_os = "linux")]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".local/share")));
+        roots.extend(data_home.map(|d| d.join("icons")));
+        roots.extend(home.map(|h| h.join(".icons")));
+        let dirs = std::env::var("XDG_DATA_DIRS").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+        roots.extend(dirs.split(':').filter(|d| !d.is_empty()).map(|d| PathBuf::from(d).join("icons")));
+    }
+    roots
+}
+
+/// The desktop's icon theme on Linux: KDE's (`kdeglobals`), else GTK's (`settings.ini`, then `gsettings`), else the first of the
+/// common ones that is installed. Read once.
+#[cfg(target_os = "linux")]
+pub fn desktop_theme() -> String {
+    static T: OnceLock<String> = OnceLock::new();
+    T.get_or_init(|| {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
+        let ini_value = |file: PathBuf, section: &str, key: &str| -> Option<String> {
+            let text = std::fs::read_to_string(file).ok()?;
+            let mut inside = false;
+            for line in text.lines().map(str::trim) {
+                if line.starts_with('[') {
+                    inside = line == section;
+                } else if inside && let Some((k, v)) = line.split_once('=') && k.trim() == key {
+                    let v = v.trim().trim_matches(['"', '\'']).to_string();
+                    return (!v.is_empty()).then_some(v);
+                }
+            }
+            None
+        };
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_ascii_lowercase();
+        let kde = ini_value(config.join("kdeglobals"), "[Icons]", "Theme")
+            .or_else(|| desktop.contains("kde").then(|| "breeze".to_string()));
+        let gtk = || {
+            ini_value(config.join("gtk-4.0/settings.ini"), "[Settings]", "gtk-icon-theme-name")
+                .or_else(|| ini_value(config.join("gtk-3.0/settings.ini"), "[Settings]", "gtk-icon-theme-name"))
+                .or_else(|| {
+                    let out = std::process::Command::new("gsettings")
+                        .args(["get", "org.gnome.desktop.interface", "icon-theme"])
+                        .stderr(std::process::Stdio::null())
+                        .output()
+                        .ok()?;
+                    let v = String::from_utf8_lossy(&out.stdout).trim().trim_matches('\'').to_string();
+                    (out.status.success() && !v.is_empty()).then_some(v)
+                })
+        };
+        let wanted = if desktop.contains("kde") { kde.or_else(gtk) } else { gtk().or(kde) };
+        let installed = |n: &str| pack_root(n).is_some();
+        wanted
+            .filter(|n| installed(n))
+            .or_else(|| ["breeze", "Papirus", "Adwaita", "elementary", "Yaru", "hicolor"].into_iter().find(|n| installed(n)).map(str::to_string))
+            .unwrap_or_default()
+    })
+    .clone()
 }
 
 fn pack_root_in(root: Option<PathBuf>, name: &str) -> Option<PathBuf> {

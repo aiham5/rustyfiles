@@ -148,7 +148,7 @@ impl LookManager {
             window_min_size: Some(gpui_kit::size(px(320.), px(180.))),
             window_background: backdrop(&s),
             focus: s.look_focus_on_open,
-            ..TitleBar::window_options()
+            ..crate::theme::titlebar_window_options()
         };
         let show_in_taskbar = s.look_show_in_taskbar;
         match cx.open_window(options, move |window, cx| {

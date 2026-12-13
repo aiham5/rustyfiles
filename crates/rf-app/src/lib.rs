@@ -565,7 +565,7 @@ fn open_main_window_handle(
         display_id,
         window_min_size: Some(size(px(720.), px(420.))),
         window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
-        ..TitleBar::window_options()
+        ..crate::theme::titlebar_window_options()
     };
     match gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| Workspace::new(start, ipc, window, cx))) {
         Ok((handle, ws)) => Some((handle, ws)),
