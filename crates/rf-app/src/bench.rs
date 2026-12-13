@@ -221,9 +221,10 @@ fn make_files(dir: &Path, n: usize, report: &dyn Fn(f32)) -> std::io::Result<()>
 }
 
 /// The "done" marker, hidden so it doesn't show in the listings.
+#[cfg(windows)]
 fn hide(p: &Path) -> std::io::Result<()> {
     std::fs::write(p, b"")?;
-    use std::os::windows::ffi::OsStrExt;
+    use crate::winext::ffi::OsStrExt;
     let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
     unsafe {
         let _ = windows::Win32::Storage::FileSystem::SetFileAttributesW(
@@ -232,6 +233,11 @@ fn hide(p: &Path) -> std::io::Result<()> {
         );
     }
     Ok(())
+}
+#[cfg(not(windows))]
+fn hide(p: &Path) -> std::io::Result<()> {
+    // (the marker's name starts with a dot: hidden already)
+    std::fs::write(p, b"")
 }
 
 fn make_images(dir: &Path, n: usize, report: &dyn Fn(f32)) -> anyhow::Result<()> {
@@ -325,14 +331,25 @@ pub fn delete_test_files() -> std::io::Result<()> {
     if d.exists() { std::fs::remove_dir_all(d) } else { Ok(()) }
 }
 
+#[cfg(windows)]
 fn free_space(p: &Path) -> u64 {
-    use std::os::windows::ffi::OsStrExt;
+    use crate::winext::ffi::OsStrExt;
     let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
     let mut free = 0u64;
     unsafe {
         let _ = windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(windows::core::PCWSTR(w.as_ptr()), Some(&mut free), None, None);
     }
     free
+}
+#[cfg(not(windows))]
+fn free_space(p: &Path) -> u64 {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else { return 0 };
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return 0;
+    }
+    st.f_bavail as u64 * st.f_frsize as u64
 }
 
 // ------------------------------------------------------------------ running

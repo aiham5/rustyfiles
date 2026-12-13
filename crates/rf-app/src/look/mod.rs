@@ -104,7 +104,7 @@ impl LookManager {
     pub fn show(path: PathBuf, opts: ShowOpts, cx: &mut App) {
         trace::start();
         // kabuk API'leri `C:/a/b` biçimini ayrıştıramaz (özellikler, küçük resimler boş gelir)
-        let path = PathBuf::from(path.to_string_lossy().replace('/', "\\"));
+        let path = crate::look::win_seps(path);
         if opts.pin {
             Self::pin_current(cx);
         } else if Self::with_active(cx, |v, w, cx| v.set_path(path.clone(), w, cx)).is_some() {
@@ -186,7 +186,7 @@ impl LookManager {
     /// else in a new one.
     pub fn compare(left: PathBuf, right: PathBuf, cx: &mut App) {
         trace::start();
-        let fix = |p: PathBuf| PathBuf::from(p.to_string_lossy().replace('/', "\\"));
+        let fix = crate::look::win_seps;
         let (left, right) = (fix(left), fix(right));
         if Self::with_active(cx, |v, w, cx| v.set_pair(left.clone(), right.clone(), w, cx)).is_some() {
             return;
@@ -210,7 +210,7 @@ impl LookManager {
 
     /// Seçim değişti: açık pencere yeni dosyayı gösterir.
     pub fn switch(path: PathBuf, cx: &mut App) {
-        let path = PathBuf::from(path.to_string_lossy().replace('/', "\\"));
+        let path = crate::look::win_seps(path);
         if Self::current_path(cx).as_ref() == Some(&path) {
             return;
         }
@@ -251,4 +251,10 @@ impl LookManager {
     pub fn current_path(cx: &mut App) -> Option<PathBuf> {
         Self::with_active(cx, |v, _, _| v.path.clone())
     }
+}
+
+
+/// Windows' shell cannot read `C:/a/b`: the separators turned to `\\` there; off Windows `/` is the separator and stays.
+pub(crate) fn win_seps(p: PathBuf) -> PathBuf {
+    if cfg!(windows) { PathBuf::from(p.to_string_lossy().replace('/', "\\")) } else { p }
 }

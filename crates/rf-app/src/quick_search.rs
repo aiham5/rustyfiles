@@ -1449,6 +1449,7 @@ fn should_close_after_drag(effect: u32, me: isize, front: isize) -> bool {
 }
 
 /// The class and the program of a window, for the log: "Chrome_WidgetWin_1 of chrome.exe".
+#[cfg(windows)]
 fn window_owner(hwnd: isize) -> String {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};
@@ -1463,6 +1464,10 @@ fn window_owner(hwnd: isize) -> String {
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
     let exe = rf_win::switcher::source::exe_of(pid).and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned())).unwrap_or_else(|| format!("pid {pid}"));
     format!("{class} of {exe}")
+}
+#[cfg(not(windows))]
+fn window_owner(hwnd: isize) -> String {
+    if hwnd == 0 { "no window".into() } else { format!("window {hwnd:#x}") }
 }
 
 fn close_later<T>(cx: &mut Context<T>) {

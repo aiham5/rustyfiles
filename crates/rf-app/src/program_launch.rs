@@ -7,8 +7,9 @@ use gpui_kit::{App, Window};
 
 use crate::i18n::tx;
 
+#[cfg(windows)]
 pub(crate) fn split_arguments(text: &str) -> anyhow::Result<Vec<OsString>> {
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use crate::winext::ffi::{OsStrExt, OsStringExt};
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::UI::Shell::CommandLineToArgvW;
     use windows::core::PCWSTR;
@@ -28,6 +29,44 @@ pub(crate) fn split_arguments(text: &str) -> anyhow::Result<Vec<OsString>> {
         let _ = LocalFree(Some(HLOCAL(argv.cast())));
         Ok(args)
     }
+}
+#[cfg(not(windows))]
+pub(crate) fn split_arguments(text: &str) -> anyhow::Result<Vec<OsString>> {
+    // shell-like: whitespace separates, '…' and "…" group, a backslash escapes the next character (not inside '…')
+    anyhow::ensure!(!text.contains('\0'), "Invalid command arguments");
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut has = false;
+    let mut chars = text.chars();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('\''), c) => cur.push(c),
+            (_, '\\') => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+                has = true;
+            }
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                has = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if has || !cur.is_empty() {
+                    args.push(OsString::from(std::mem::take(&mut cur)));
+                    has = false;
+                }
+            }
+            (_, c) => cur.push(c),
+        }
+    }
+    anyhow::ensure!(quote.is_none(), "Invalid command arguments");
+    if has || !cur.is_empty() {
+        args.push(OsString::from(cur));
+    }
+    Ok(args)
 }
 
 /// One argument for [`launch`]: text the user wrote in the command, or a path rustyfiles put in (a selected file, the folder).
@@ -78,7 +117,7 @@ pub(crate) fn takes_drops(path: &Path) -> bool {
 /// Starts an executable or a batch script, or returns the directory a shortcut points to.
 /// Run off the UI thread. Paths are passed as individual arguments.
 pub(crate) fn launch(program: PathBuf, arguments: Vec<Arg>, folder: Option<PathBuf>) -> anyhow::Result<Option<PathBuf>> {
-    use std::os::windows::process::CommandExt as _;
+    use crate::winext::process::CommandExt as _;
     let uses_paths = arguments.iter().any(|a| matches!(a, Arg::Path(_)));
     let (exe, existing, working_dir) = if program.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
         let shortcut = rf_win::shortcut::resolve(&program)?;

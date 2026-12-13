@@ -163,7 +163,7 @@ fn read_fast_local_100ns(path: &Path) -> Option<u64> {
     if !has_fast_header_ext(path) {
         return None;
     }
-    use std::os::windows::fs::MetadataExt;
+    use crate::winext::fs::MetadataExt;
     let md = std::fs::symlink_metadata(path).ok()?;
     wp::precheck(md.file_attributes()).ok()?;
     rf_core::media_duration::duration_100ns(path)
@@ -558,7 +558,7 @@ impl FolderView {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};

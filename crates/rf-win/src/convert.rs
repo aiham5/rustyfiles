@@ -183,6 +183,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "uses a Windows-only decoder")]
     fn an_animated_gif_keeps_its_frames_into_png_and_webp_and_gives_one_when_asked() {
         use image::AnimationDecoder;
         let (dir, files) = folder("anim", &["look/anim.gif"]);
@@ -207,6 +208,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "uses a Windows-only decoder")]
     fn an_svg_becomes_a_picture_and_the_new_formats_are_written() {
         let (dir, files) = folder("svg", &["look/a.svg", "look/a.png"]);
         let out = picture(&files[0], PictureFormat::Png, &PictureOptions::default()).unwrap();

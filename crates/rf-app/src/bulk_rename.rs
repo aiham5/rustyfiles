@@ -633,7 +633,7 @@ mod tests {
 
     #[test]
     fn run_plan_rollback_preserves_files_when_swap_step_fails() {
-        use std::os::windows::fs::OpenOptionsExt;
+        use crate::winext::fs::OpenOptionsExt;
         let dir = std::env::temp_dir().join(format!("rf-bulkrename-rollback-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

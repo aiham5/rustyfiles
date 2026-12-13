@@ -17,3 +17,10 @@ image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 libc.workspace = true
+# Used by the rf-win modules that need no Windows API and are shared as they are (see lib.rs).
+rf-convert.workspace = true
+rayon.workspace = true
+russh = { version = "0.66", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh-sftp = "4"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"] }
+rf-win32-compat = { path = "../rf-win32-compat" }

@@ -19,6 +19,8 @@
   Written from scratch in Rust, for Windows and now macOS.
 </p>
 
+> **Linux:** this fork's `linux` branch builds and runs on Linux. See [LINUX.md](LINUX.md) for build steps and what works.
+
 <table align="center">
   <tr>
     <td align="center" width="25%"><h3>0.1 s</h3>to open a folder of 100,000 files<br><sub>File Explorer: 1.15 s</sub></td>

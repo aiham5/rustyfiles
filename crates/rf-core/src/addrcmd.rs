@@ -240,6 +240,10 @@ pub fn expand_vars(s: &str, lookup: &dyn Fn(&str) -> Option<String>) -> String {
 /// (Discord, 2026-12-01: "normalising typed paths, e:/ becomes E:\"). Only a path with a drive letter or a `\\server` start is touched;
 /// anything else (a relative name, `ftp://…`, `shell:…`, an alias) comes back as it was. Nothing is read from the disk.
 pub fn tidy_typed_path(s: &str) -> String {
+    // drive letters and `\\server` paths are Windows' own; off Windows what was typed is the path
+    if !cfg!(windows) {
+        return s.to_string();
+    }
     let b = s.as_bytes();
     let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && !s[2..].starts_with("//");
     let unc = (s.starts_with(r"\\") || s.starts_with("//")) && !s.contains("://");

@@ -7370,6 +7370,7 @@ dependencies = [
  "gpui-kit",
  "gpui-pre-windows",
  "image",
+ "libc",
  "log",
  "mail-parser",
  "memchr",
@@ -7382,9 +7383,12 @@ dependencies = [
  "rf-core",
  "rf-dialog",
  "rf-elevate",
+ "rf-gpui-shim",
+ "rf-linux",
  "rf-nearby",
  "rf-player",
  "rf-win",
+ "rf-win32-compat",
  "rustdecoder",
  "serde",
  "serde_json",
@@ -7501,6 +7505,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rf-gpui-shim"
+version = "1.2.1"
+
+[[package]]
 name = "rf-jxl"
 version = "1.2.1"
 dependencies = [
@@ -7529,9 +7537,15 @@ dependencies = [
  "libc",
  "log",
  "parking_lot",
+ "rayon",
+ "rf-convert",
  "rf-core",
+ "rf-win32-compat",
+ "russh",
+ "russh-sftp",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -7621,6 +7635,10 @@ dependencies = [
  "windows-registry 0.6.1",
  "zip 9.9.0",
 ]
+
+[[package]]
+name = "rf-win32-compat"
+version = "1.2.1"
 
 [[package]]
 name = "rfc6979"

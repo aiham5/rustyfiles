@@ -441,6 +441,26 @@ mod tests {
 /// shell names (`shell:…`, `::{…}`), device / verbatim paths and relative paths are left
 /// as they are.
 pub fn clean_path(p: &Path) -> PathBuf {
+    #[cfg(not(windows))]
+    {
+        // off Windows `/` is the separator and a `\\` is part of a name: fold `.` and `..` of an absolute path, drop a trailing `/`
+        let Some(s) = p.to_str() else { return p.to_path_buf() };
+        if s.contains("://") || !s.starts_with('/') {
+            return p.to_path_buf();
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        for c in s.split('/') {
+            match c {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                c => parts.push(c),
+            }
+        }
+        return PathBuf::from(format!("/{}", parts.join("/")));
+    }
+    #[allow(unreachable_code)]
     const B: char = '\\';
     let Some(s) = p.to_str() else { return p.to_path_buf() };
     let lower = s.to_ascii_lowercase();

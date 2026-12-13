@@ -13,7 +13,7 @@ pub mod accent {
     pub const DEFAULT_ACCENT: u32 = 0x0078D4;
     static OVERRIDE: AtomicU32 = AtomicU32::new(u32::MAX);
 
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct AccentPalette {
         pub shades: [u32; 7],
     }
@@ -119,16 +119,184 @@ pub mod apps {
 }
 
 pub mod clipboard {
+    //! Files on the clipboard: kept in this process (so copy and paste between rustyfiles windows always works) and offered to
+    //! the desktop as `text/uri-list` through `wl-copy` (Wayland) or `xclip` (X11) when either is installed; files copied in
+    //! another file manager are read back the same way.
+    use std::io::Write;
     use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+
     use crate::fileops::Transfer;
 
-    pub fn clear(_owner: isize) -> anyhow::Result<()> { Ok(()) }
-    pub fn sequence() -> u32 { 0 }
-    pub fn set_files(_owner: isize, _paths: &[PathBuf], _kind: Transfer) -> anyhow::Result<()> { Ok(()) }
-    pub fn has_files() -> bool { false }
-    pub fn can_paste() -> bool { false }
-    pub fn get_files(_owner: isize) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>> { Ok(None) }
-    pub fn set_image(_owner: isize, _w: u32, _h: u32, _rgba: &[u8], _png: &[u8]) -> anyhow::Result<()> { Ok(()) }
+    static SEQ: AtomicU32 = AtomicU32::new(1);
+    static OURS: Mutex<Option<(Vec<PathBuf>, Transfer, String)>> = Mutex::new(None);
+    static PEEK: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+
+    fn wayland() -> bool {
+        std::env::var_os("WAYLAND_DISPLAY").is_some()
+    }
+
+    fn encode(p: &std::path::Path) -> String {
+        use std::os::unix::ffi::OsStrExt;
+        let mut out = String::from("file://");
+        for &b in p.as_os_str().as_bytes() {
+            if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    fn decode(uri: &str) -> Option<PathBuf> {
+        use std::os::unix::ffi::OsStringExt;
+        let rest = uri.trim().strip_prefix("file://")?;
+        // `file://host/path`: only the local host is ours
+        let rest = if rest.starts_with('/') { rest } else { &rest[rest.find('/')?..] };
+        let b = rest.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' && i + 2 < b.len() {
+                if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).ok()?, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+        Some(PathBuf::from(std::ffi::OsString::from_vec(out)))
+    }
+
+    fn uri_list(paths: &[PathBuf]) -> String {
+        paths.iter().map(|p| encode(p)).collect::<Vec<_>>().join("\r\n")
+    }
+
+    /// Hands the list to the desktop's clipboard; quietly nothing when neither tool is there.
+    fn export(list: &str, kind: Transfer) {
+        let gnome = format!("{}\n{}", if kind == Transfer::Move { "cut" } else { "copy" }, list.replace("\r\n", "\n"));
+        let tries: Vec<(&str, Vec<&str>, String)> = if wayland() {
+            vec![("wl-copy", vec!["--type", "text/uri-list"], list.to_string())]
+        } else {
+            vec![
+                ("xclip", vec!["-selection", "clipboard", "-t", "text/uri-list", "-i"], list.to_string()),
+                ("xsel", vec!["--clipboard", "--input"], gnome),
+            ]
+        };
+        for (prog, args, text) in tries {
+            let Ok(mut child) = Command::new(prog).args(&args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+            else {
+                continue;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            // wl-copy and xclip stay in the background serving the selection; reap them off this thread
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return;
+        }
+    }
+
+    /// The desktop clipboard's `text/uri-list`, if a tool can read it.
+    fn system_list() -> Option<String> {
+        let (prog, args): (&str, &[&str]) = if wayland() {
+            ("wl-paste", &["--no-newline", "--type", "text/uri-list"])
+        } else {
+            ("xclip", &["-selection", "clipboard", "-t", "text/uri-list", "-o"])
+        };
+        let out = Command::new(prog).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        (!text.trim().is_empty()).then_some(text)
+    }
+
+    fn parse(text: &str) -> Vec<PathBuf> {
+        text.lines().filter(|l| !l.starts_with('#')).filter_map(decode).collect()
+    }
+
+    pub fn clear(_owner: isize) -> anyhow::Result<()> {
+        *OURS.lock().unwrap() = None;
+        SEQ.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn sequence() -> u32 {
+        SEQ.load(Ordering::SeqCst)
+    }
+
+    pub fn set_files(_owner: isize, paths: &[PathBuf], kind: Transfer) -> anyhow::Result<()> {
+        let list = uri_list(paths);
+        export(&list, kind);
+        *OURS.lock().unwrap() = Some((paths.to_vec(), kind, list));
+        *PEEK.lock().unwrap() = None;
+        SEQ.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Ours, or files another program put there (looked at no more than once a second: this is asked while drawing).
+    pub fn has_files() -> bool {
+        if OURS.lock().unwrap().is_some() {
+            return true;
+        }
+        let mut peek = PEEK.lock().unwrap();
+        if let Some((at, had)) = *peek
+            && at.elapsed() < Duration::from_secs(1)
+        {
+            return had;
+        }
+        let had = system_list().is_some_and(|t| !parse(&t).is_empty());
+        *peek = Some((Instant::now(), had));
+        had
+    }
+
+    pub fn can_paste() -> bool {
+        has_files()
+    }
+
+    pub fn get_files(_owner: isize) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>> {
+        let system = system_list();
+        let ours = OURS.lock().unwrap().clone();
+        match (ours, system) {
+            // something else was copied since: the desktop's list wins
+            (Some((_, _, list)), Some(sys)) if parse(&sys) != parse(&list) => Ok(Some((parse(&sys), Transfer::Copy))),
+            (Some((paths, kind, _)), _) => Ok(Some((paths, kind))),
+            (None, Some(sys)) => {
+                let paths = parse(&sys);
+                Ok((!paths.is_empty()).then_some((paths, Transfer::Copy)))
+            }
+            (None, None) => Ok(None),
+        }
+    }
+
+    pub fn set_image<O>(_owner: O, _w: u32, _h: u32, _rgba: &[u8], _png: &[u8]) -> anyhow::Result<()> { Ok(()) }
+    pub enum Content {
+        Png(Vec<u8>),
+        Rgba { w: u32, h: u32, rgba: Vec<u8> },
+        Text(String),
+    }
+    pub fn get_content(_owner: isize) -> anyhow::Result<Option<Content>> { Ok(None) }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn names_with_spaces_and_accents_survive_the_uri_list() {
+            let paths = vec![PathBuf::from("/home/a/My Files/çay #1.txt"), PathBuf::from("/tmp/plain")];
+            assert_eq!(parse(&uri_list(&paths)), paths);
+            assert_eq!(decode("file://localhost/tmp/x%20y"), Some(PathBuf::from("/tmp/x y")));
+        }
+    }
 }
 
 pub mod complete {
@@ -237,7 +405,15 @@ pub mod diskusage {
             }
         }
         pub fn cancel(&self) {}
+        /// rf-win tries a fast reader first (the NTFS table); there is none here, so this is [`DiskScan::start`].
+        pub fn start_with(
+            root: PathBuf,
+            _fast: impl FnOnce(&Path, &AtomicBool, &Progress) -> Option<DiskTree> + Send + 'static,
+        ) -> DiskScan {
+            DiskScan::start(root)
+        }
     }
+    pub fn mft_volume(_path: &std::path::Path) -> Option<char> { None }
 }
 
 pub mod docs {
@@ -280,6 +456,7 @@ pub mod drives {
         pub free: u64,
         pub fs: String,
         pub external: bool,
+        pub no_media: bool,
     }
 
     impl Drive {
@@ -310,20 +487,147 @@ pub mod drives {
     pub fn hidden() -> u32 { HIDDEN_MASK.load(Ordering::Relaxed) }
     pub fn policy_hidden() -> u32 { 0 }
     pub fn visible_drives() -> Vec<Drive> { list_drives() }
-    pub fn letter_present(_letter: char) -> bool { false }
+    pub fn letter_present(letter: char) -> bool { list_drives().iter().any(|d| d.letter == letter) }
 
-    /// Minimal root volume entry for scaffolding; UDisks2 / mount enumeration lands in a follow-up PR.
+    /// File systems that are never shown as drives (kernel and container pseudo file systems).
+    const PSEUDO: &[&str] = &[
+        "proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "securityfs", "cgroup", "cgroup2", "pstore", "bpf", "debugfs", "tracefs",
+        "configfs", "fusectl", "mqueue", "hugetlbfs", "autofs", "binfmt_misc", "efivarfs", "ramfs", "rpc_pipefs", "nsfs", "overlay",
+        "squashfs", "fuse.portal", "fuse.gvfsd-fuse", "selinuxfs", "zram",
+    ];
+    const NETWORK: &[&str] = &["nfs", "nfs4", "cifs", "smb3", "smbfs", "fuse.sshfs", "sshfs", "9p", "fuse.rclone", "davfs", "fuse.davfs2"];
+
+    /// Undoes the octal escapes of /proc/self/mountinfo (`\040` is a space).
+    fn unescape(s: &str) -> String {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'\\' && i + 3 < b.len() && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
+                out.push((b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0'));
+                i += 4;
+            } else {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// A stable stand-in for a drive letter: one character of Unicode's private use area per mount point (never a real letter, so
+    /// Windows' letter masks leave it alone).
+    fn letter_for(root: &Path) -> char {
+        if root == Path::new("/") {
+            return '/';
+        }
+        let h = root.as_os_str().as_encoded_bytes().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &c| (h ^ u64::from(c)).wrapping_mul(0x100_0000_01b3));
+        char::from_u32(0xE000 + (h % 6000) as u32).unwrap_or('?')
+    }
+
+    fn space(root: &Path) -> (u64, u64) {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c) = std::ffi::CString::new(root.as_os_str().as_bytes()) else { return (0, 0) };
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            return (0, 0);
+        }
+        let f = st.f_frsize as u64;
+        (st.f_blocks as u64 * f, st.f_bavail as u64 * f)
+    }
+
+    /// The labels of block devices (/dev/disk/by-label), by their device path.
+    fn labels() -> std::collections::HashMap<PathBuf, String> {
+        let mut out = std::collections::HashMap::new();
+        if let Ok(rd) = std::fs::read_dir("/dev/disk/by-label") {
+            for e in rd.flatten() {
+                if let Ok(dev) = std::fs::canonicalize(e.path()) {
+                    out.insert(dev, unescape(&e.file_name().to_string_lossy().replace("\\x20", " ")));
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether a block device (/dev/sdb1) sits on a removable disk or on USB.
+    fn removable_dev(dev: &Path) -> bool {
+        let Some(name) = dev.file_name().and_then(|n| n.to_str()) else { return false };
+        let Ok(sys) = std::fs::canonicalize(format!("/sys/class/block/{name}")) else { return false };
+        // a partition's disk is its parent folder in /sys
+        let disk = if sys.join("partition").exists() { sys.parent().map(Path::to_path_buf).unwrap_or(sys.clone()) } else { sys.clone() };
+        std::fs::read_to_string(disk.join("removable")).is_ok_and(|r| r.trim() == "1") || disk.to_string_lossy().contains("/usb")
+    }
+
+    /// The mounted file systems a person would call drives: the root, /home and /boot when separate, disks mounted under /run/media,
+    /// /media and /mnt, and network shares. Read from /proc/self/mountinfo, sizes from statvfs.
     pub fn list_drives() -> Vec<Drive> {
-        vec![Drive {
-            root: PathBuf::from("/"),
-            letter: '/',
-            label: "File System".into(),
-            kind: DriveKind::Fixed,
-            total: 0,
-            free: 0,
-            fs: String::new(),
-            external: false,
-        }]
+        let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
+            return vec![root_only()];
+        };
+        let labels = labels();
+        let mut out: Vec<Drive> = Vec::new();
+        for line in info.lines() {
+            // id parent major:minor root mountpoint options [optional...] - fstype source superoptions
+            let Some((left, right)) = line.split_once(" - ") else { continue };
+            let l: Vec<&str> = left.split(' ').collect();
+            let r: Vec<&str> = right.split(' ').collect();
+            if l.len() < 5 || r.len() < 2 {
+                continue;
+            }
+            let (mount, fs, source) = (unescape(l[4]), r[0].to_string(), unescape(r[1]));
+            // (l[3], the mount's root inside its file system, is not looked at: btrfs subvolumes, as CachyOS installs them, mount `/@`)
+            if PSEUDO.contains(&fs.as_str()) {
+                continue;
+            }
+            let network = NETWORK.contains(&fs.as_str());
+            let shown = mount == "/"
+                || mount == "/home"
+                || mount.starts_with("/run/media/")
+                || mount.starts_with("/media/")
+                || mount.starts_with("/mnt/")
+                || network;
+            if !shown || out.iter().any(|d| d.root == Path::new(&mount)) {
+                continue;
+            }
+            let root = PathBuf::from(&mount);
+            let dev = PathBuf::from(&source);
+            let removable = !network && (mount.starts_with("/run/media/") || mount.starts_with("/media/") || removable_dev(&dev));
+            let optical = matches!(fs.as_str(), "iso9660" | "udf");
+            let (total, free) = space(&root);
+            let label = std::fs::canonicalize(&dev).ok().and_then(|d| labels.get(&d).cloned()).unwrap_or_else(|| match mount.as_str() {
+                "/" => "File System".to_string(),
+                "/home" => "Home".to_string(),
+                _ => root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| mount.clone()),
+            });
+            out.push(Drive {
+                letter: letter_for(&root),
+                root,
+                label,
+                kind: if network {
+                    DriveKind::Network
+                } else if optical {
+                    DriveKind::Optical
+                } else if removable {
+                    DriveKind::Removable
+                } else {
+                    DriveKind::Fixed
+                },
+                total,
+                free,
+                fs,
+                external: removable,
+                no_media: false,
+            });
+        }
+        if !out.iter().any(|d| d.root == Path::new("/")) {
+            out.insert(0, root_only());
+        }
+        out
+    }
+
+    fn root_only() -> Drive {
+        let root = PathBuf::from("/");
+        let (total, free) = space(&root);
+        Drive { root, letter: '/', label: "File System".into(), kind: DriveKind::Fixed, total, free, fs: String::new(), external: false, no_media: false }
     }
 
     pub fn share_label(_share: &str) -> Option<String> { None }
@@ -383,6 +687,7 @@ pub mod editors {
     pub fn name_of(list: &[Editor], exe: &Path) -> Option<&'static str> {
         list.iter().find(|e| e.exe == exe).map(|e| e.name)
     }
+    pub fn registered_program(_name: &str, _verb: &str) -> Option<std::path::PathBuf> { None }
 }
 
 pub mod elf {
@@ -451,8 +756,8 @@ pub mod fastcopy {
         pub fn mismatched(&self) -> bool { self.src_dir != self.dst_dir }
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Resolve { Replace, Skip, KeepBoth }
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Resolve { Replace, Skip, KeepBoth, As(String) }
 
     #[derive(Debug, Clone, Default)]
     pub struct Outcome {
@@ -483,8 +788,8 @@ pub mod fastcopy {
     pub fn copy(_sources: &[PathBuf], _dest_dir: &Path, _tracker: &Tracker, _threads: usize) -> Outcome {
         Outcome::default()
     }
-    pub fn transfer(_kind: Transfer, _sources: &[PathBuf], _dest_dir: &Path, _tracker: Arc<Tracker>) -> anyhow::Result<bool> {
-        anyhow::bail!("file transfer not implemented on Linux yet")
+    pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+        crate::engine::transfer(kind, sources, dest_dir, &tracker)
     }
 }
 
@@ -493,11 +798,11 @@ pub mod fastdelete {
     use std::sync::Arc;
     use crate::fileops::Tracker;
 
-    pub fn delete_permanent(_paths: &[PathBuf], _tracker: Arc<Tracker>, _threads: usize) -> anyhow::Result<bool> {
-        anyhow::bail!("delete not implemented on Linux yet")
+    pub fn delete_permanent(paths: &[PathBuf], tracker: Arc<Tracker>, _threads: usize) -> anyhow::Result<bool> {
+        crate::engine::delete(paths, true, &tracker)
     }
-    pub fn delete_without_shell(_paths: &[PathBuf], _tracker: Arc<Tracker>, _threads: usize) -> anyhow::Result<bool> {
-        anyhow::bail!("delete not implemented on Linux yet")
+    pub fn delete_without_shell(paths: &[PathBuf], tracker: Arc<Tracker>, _threads: usize) -> anyhow::Result<bool> {
+        crate::engine::delete(paths, true, &tracker)
     }
     pub fn remove_verified(_files: &[PathBuf], _dirs: &[PathBuf]) -> bool { false }
     pub fn threads_for(_paths: &[PathBuf]) -> usize { 1 }
@@ -510,7 +815,22 @@ pub mod fastrecycle {
 
     pub fn info_bytes(_size: u64, _deleted: u64, _original: &str) -> Vec<u8> { Vec::new() }
     pub fn bin_names(_item: &Path, _six: &str) -> (String, String) { (String::new(), String::new()) }
-    pub fn recycle(paths: &[PathBuf], _tracker: &Arc<Tracker>) -> Vec<PathBuf> { paths.to_vec() }
+    /// Into the trash; returns what could not go there (left for the caller's slower path, which reports it).
+    pub fn recycle(paths: &[PathBuf], tracker: &Arc<Tracker>) -> Vec<PathBuf> {
+        let mut rest = Vec::new();
+        for p in paths {
+            if tracker.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                rest.push(p.clone());
+                continue;
+            }
+            match crate::trash::trash(p) {
+                Ok(bin) => tracker.results.lock().unwrap_or_else(|e| e.into_inner()).push((p.clone(), bin)),
+                Err(_) => rest.push(p.clone()),
+            }
+        }
+        rest
+    }
+    pub fn bin_refuses_any(_paths: &[std::path::PathBuf]) -> bool { false }
 }
 
 pub mod fileactions {
@@ -627,6 +947,7 @@ pub mod fileops {
         pub ask: Option<Box<dyn Fn(&[crate::fastcopy::Conflict]) -> Option<Vec<crate::fastcopy::Resolve>> + Send + Sync>>,
         pub failures: Mutex<Vec<(i32, Option<PathBuf>)>>,
         pub in_use: Option<Box<dyn Fn(&[PathBuf], Held) -> bool + Send + Sync>>,
+        pub retitle: Option<Box<dyn Fn(String) + Send + Sync>>,
     }
 
     impl Tracker {
@@ -657,28 +978,39 @@ pub mod fileops {
                 ask: None,
                 failures: Mutex::new(Vec::new()),
                 in_use: None,
+                retitle: None,
             }
         }
     }
 
     pub fn set_dialog_owner(_hwnd: isize) {}
-    pub fn shell_copy(_sources: &[PathBuf], _dest_dir: &Path, _flags: u32) -> anyhow::Result<()> {
-        anyhow::bail!("not implemented on Linux yet")
+    pub fn shell_copy(sources: &[PathBuf], dest_dir: &Path, _flags: u32) -> anyhow::Result<()> {
+        crate::engine::transfer(Transfer::Copy, sources, dest_dir, &crate::engine::quiet_tracker()).map(|_| ())
     }
-    pub fn transfer(_kind: Transfer, _sources: &[PathBuf], _dest_dir: &Path) -> anyhow::Result<bool> {
-        anyhow::bail!("not implemented on Linux yet")
+    pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path) -> anyhow::Result<bool> {
+        crate::engine::transfer(kind, sources, dest_dir, &crate::engine::quiet_tracker())
     }
-    pub fn transfer_tracked(_kind: Transfer, _sources: &[PathBuf], _dest_dir: &Path, _tracker: Arc<Tracker>) -> anyhow::Result<bool> {
-        anyhow::bail!("not implemented on Linux yet")
+    pub fn transfer_tracked(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+        crate::engine::transfer(kind, sources, dest_dir, &tracker)
     }
-    pub fn delete(_paths: &[PathBuf], _permanent: bool) -> anyhow::Result<bool> {
-        anyhow::bail!("not implemented on Linux yet")
+    pub fn delete(paths: &[PathBuf], permanent: bool) -> anyhow::Result<bool> {
+        crate::engine::delete(paths, permanent, &crate::engine::quiet_tracker())
     }
-    pub fn delete_tracked(_paths: &[PathBuf], _permanent: bool, _tracker: Arc<Tracker>) -> anyhow::Result<bool> {
-        anyhow::bail!("not implemented on Linux yet")
+    pub fn delete_tracked(paths: &[PathBuf], permanent: bool, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+        crate::engine::delete(paths, permanent, &tracker)
     }
-    pub fn rename(_path: &Path, _new_name: &str) -> anyhow::Result<bool> {
-        anyhow::bail!("not implemented on Linux yet")
+    /// Renames in place. A name taken by another item is refused; a change of case alone is allowed.
+    pub fn rename(path: &Path, new_name: &str) -> anyhow::Result<bool> {
+        anyhow::ensure!(!new_name.is_empty() && !new_name.contains('/') && new_name != "." && new_name != "..", "\"{new_name}\" is not a valid name");
+        let target = path.parent().map(|p| p.join(new_name)).unwrap_or_else(|| PathBuf::from(new_name));
+        if target == path {
+            return Ok(true);
+        }
+        match rename_no_replace(path, &target) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => anyhow::bail!("{} already exists", target.display()),
+            Err(e) => Err(anyhow::anyhow!("{}: {e}", path.display())),
+        }
     }
     pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
         use std::ffi::CString;
@@ -725,6 +1057,20 @@ pub mod fileops {
         std::fs::write(&p, b"")?;
         Ok(p)
     }
+    #[derive(Debug, Clone)]
+    pub struct HeldSkipped {
+        pub held: Held,
+        pub left: Vec<std::path::PathBuf>,
+    }
+    impl std::fmt::Display for HeldSkipped {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let verb = if self.held == Held::Delete { "deleted" } else { "moved" };
+            write!(f, "{} item(s) skipped because another program has them open; the rest was {verb}", self.left.len())
+        }
+    }
+    impl std::error::Error for HeldSkipped {}
+    /// Explorer's namespace folders take a new folder through the shell; there are none here.
+    pub fn new_folder_in_shell(_parsing: &str, _name: &str) -> anyhow::Result<bool> { Ok(false) }
 }
 
 pub mod foldersize {
@@ -995,6 +1341,18 @@ pub mod known {
     pub enum KnownFolder { Desktop, Downloads, Documents, Pictures, Music, Videos, Profile }
 
     impl KnownFolder {
+        /// The name Explorer's "This PC" gives the folder; there is no such namespace here, so it is the folder's own path.
+        pub fn this_pc_name(self) -> &'static str {
+            match self {
+                KnownFolder::Desktop => "Desktop",
+                KnownFolder::Downloads => "Downloads",
+                KnownFolder::Documents => "Documents",
+                KnownFolder::Pictures => "Pictures",
+                KnownFolder::Music => "Music",
+                KnownFolder::Videos => "Videos",
+                KnownFolder::Profile => "~",
+            }
+        }
         pub const PINNED_DEFAULTS: [KnownFolder; 6] = [
             KnownFolder::Desktop,
             KnownFolder::Downloads,
@@ -1242,6 +1600,7 @@ pub mod look {
         pub fn process_running(_exe: &str) -> bool { false }
         pub fn in_top_strip(_p: (i32, i32), _width: i32, _strip: i32) -> bool { false }
         pub fn pointer_in_top_strip(_hwnd: isize, _strip: i32) -> bool { false }
+        pub fn raise_without_focus(_hwnd: isize) {}
     }
 
     pub mod decode {
@@ -1268,20 +1627,63 @@ pub mod look {
 
         pub fn is_raw(_ext: &str) -> bool { false }
         pub fn decode_raw_preview(_path: &Path, _max_side: u32) -> Option<Decoded> { None }
-        pub fn dimensions(_path: &Path) -> Option<(u32, u32)> { None }
-        pub fn decode_full(_path: &Path, _max_side: u32) -> anyhow::Result<Decoded> {
-            anyhow::bail!("image decode not implemented on Linux yet")
+
+        /// `img` in BGRA, its long side at most `max_side` (never enlarged).
+        pub(crate) fn bgra_within(img: image::RgbaImage, max_side: u32) -> Bgra {
+            let (w, h) = img.dimensions();
+            let img = if w.max(h) > max_side && max_side > 0 {
+                let scale = f64::from(max_side) / f64::from(w.max(h));
+                let (nw, nh) = (((f64::from(w) * scale).round() as u32).max(1), ((f64::from(h) * scale).round() as u32).max(1));
+                image::imageops::resize(&img, nw, nh, image::imageops::FilterType::CatmullRom)
+            } else {
+                img
+            };
+            let (width, height) = img.dimensions();
+            let mut data = img.into_raw();
+            for px in data.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            Bgra { width, height, data }
         }
-        pub fn decode_picture(_path: &Path, _max_side: u32) -> anyhow::Result<Decoded> {
-            anyhow::bail!("image decode not implemented on Linux yet")
+
+        /// The picture through the `image` crate, turned as its EXIF says.
+        fn decode_image(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+            use image::ImageDecoder;
+            let reader = image::ImageReader::open(path)?.with_guessed_format()?;
+            let mut decoder = reader.into_decoder()?;
+            let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+            let mut img = image::DynamicImage::from_decoder(decoder)?;
+            img.apply_orientation(orientation);
+            let rgba = img.into_rgba8();
+            let (width, height) = rgba.dimensions();
+            Ok(Decoded { source: DecodedSource::Image, frames: vec![(bgra_within(rgba, max_side), 0)], orientation: 1, exif: Vec::new(), width, height })
+        }
+
+        pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
+            image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_dimensions().ok()
+        }
+        pub fn decode_full(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+            decode_image(path, max_side)
+        }
+        pub fn decode_picture(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+            decode_image(path, max_side)
+        }
+        pub fn decode_whole(path: &Path) -> anyhow::Result<Decoded> {
+            decode_image(path, u32::MAX)
+        }
+        pub fn decode_svg_whole(_path: &Path, _max_side: u32) -> anyhow::Result<Decoded> {
+            anyhow::bail!("SVG conversion is not available on Linux yet")
+        }
+        pub fn decode_raw_whole(_path: &Path) -> anyhow::Result<Decoded> {
+            anyhow::bail!("RAW conversion is not available on Linux yet")
         }
         pub fn decode_raw_detail(
-            _path: &Path,
-            _max_side: u32,
+            path: &Path,
+            max_side: u32,
             _preview_orientation: u8,
             _preview_size: (u32, u32),
         ) -> anyhow::Result<Decoded> {
-            anyhow::bail!("RAW decode not implemented on Linux yet")
+            decode_image(path, max_side)
         }
         pub fn same_raw_aspect(_a: (u32, u32), _b: (u32, u32)) -> bool { true }
     }
@@ -1348,6 +1750,12 @@ pub mod openrules {
     pub fn open_in(_program: &str, _file: &Path) -> anyhow::Result<()> {
         anyhow::bail!("open_in not implemented on Linux yet")
     }
+    pub fn open_many(paths: Vec<std::path::PathBuf>) {
+        for p in paths {
+            let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+        }
+    }
+    pub fn set_open_alone(_on: bool) {}
 }
 
 pub mod organize {
@@ -1524,26 +1932,47 @@ pub mod recycle {
 
     pub struct ShellBin;
     impl crate::organize::Recycler for ShellBin {
-        fn can_recycle(&self, _path: &Path) -> bool { false }
-        fn recycle(&self, _paths: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
-            anyhow::bail!("trash not implemented on Linux yet")
+        fn can_recycle(&self, path: &Path) -> bool { path.symlink_metadata().is_ok() }
+        fn recycle(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
+            paths.iter().map(|p| crate::trash::trash(p).map(|b| (p.clone(), b)).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))).collect()
         }
     }
     impl rf_core::recycle_bin::BinBackend for ShellBin {
-        fn list_keys(&self) -> anyhow::Result<Vec<String>> { Ok(Vec::new()) }
-        fn delete_keys(&self, _keys: &[String]) -> anyhow::Result<()> { Ok(()) }
+        fn list_keys(&self) -> anyhow::Result<Vec<String>> { list_keys_only() }
+        fn delete_keys(&self, keys: &[String]) -> anyhow::Result<()> { delete_by_keys(keys) }
     }
 
     pub fn attribute_survey() -> anyhow::Result<(usize, usize, usize, usize, usize)> { Ok((0, 0, 0, 0, 0)) }
-    pub fn list_keys_only() -> anyhow::Result<Vec<String>> { Ok(Vec::new()) }
-    pub fn list() -> anyhow::Result<Vec<RecycleItem>> { Ok(Vec::new()) }
-    pub fn restore(_items: &[RecycleItem]) -> anyhow::Result<()> { Ok(()) }
-    pub fn restore_moved(_pairs: &[(PathBuf, PathBuf)], _cancel: &dyn Fn() -> bool) -> Restored { Restored::default() }
-    pub fn cut(_items: &[RecycleItem]) -> anyhow::Result<()> { Ok(()) }
-    pub fn in_bin(_path: &Path) -> bool { false }
-    pub fn delete_by_keys(_keys: &[String]) -> anyhow::Result<()> { Ok(()) }
-    pub fn empty(_confirm: bool) -> anyhow::Result<()> { Ok(()) }
-    pub fn info() -> anyhow::Result<(u64, u64)> { Ok((0, 0)) }
+    /// The keys of the trash's items: each one's path in a trash's `files/`.
+    pub fn list_keys_only() -> anyhow::Result<Vec<String>> { Ok(crate::trash::list().into_iter().map(|i| i.parsing_path).collect()) }
+    pub fn list() -> anyhow::Result<Vec<RecycleItem>> { Ok(crate::trash::list()) }
+    pub fn restore(items: &[RecycleItem]) -> anyhow::Result<()> { crate::trash::restore(items) }
+    pub fn restore_moved(pairs: &[(PathBuf, PathBuf)], cancel: &dyn Fn() -> bool) -> Restored { crate::trash::restore_moved(pairs, cancel) }
+    /// Cut from the trash: put back where they were (no clipboard trick of the shell's here).
+    pub fn cut(items: &[RecycleItem]) -> anyhow::Result<()> { crate::trash::restore(items) }
+    pub fn in_bin(path: &Path) -> bool { crate::trash::in_bin(path) }
+    pub fn delete_by_keys(keys: &[String]) -> anyhow::Result<()> {
+        let trash = crate::trash::trash_dirs();
+        for k in keys {
+            let p = PathBuf::from(k);
+            // (only what lies in a trash: a key is never any other path)
+            if trash.iter().any(|t| p.starts_with(t.join("files"))) {
+                crate::trash::delete_item(&p)?;
+            }
+        }
+        Ok(())
+    }
+    pub fn empty(_confirm: bool) -> anyhow::Result<()> { crate::trash::empty() }
+    pub fn info() -> anyhow::Result<(u64, u64)> {
+        let items = crate::trash::list();
+        Ok((items.len() as u64, items.iter().map(|i| i.size).sum()))
+    }
+    pub fn drag_out(_owner: isize, _ui_thread: u32, _keys: &[String]) -> anyhow::Result<u32> {
+        anyhow::bail!("dragging out of the trash is not available on Linux yet")
+    }
+    pub fn drop_into(_owner: isize, _dir: &std::path::Path, _bin_paths: &[std::path::PathBuf]) -> anyhow::Result<()> {
+        anyhow::bail!("dropping trash items is not available on Linux yet")
+    }
 }
 
 pub mod rotate {
@@ -1630,6 +2059,8 @@ pub mod search {
 
 pub mod shell {
     use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::Mutex;
 
     pub fn ensure_com() {}
     pub fn mark_ui_thread() {}
@@ -1637,21 +2068,100 @@ pub mod shell {
     pub fn notify_updated(_dir: &Path) {}
     pub fn note_recent(_path: &Path) {}
     pub fn records_recent(_path: &Path) -> bool { false }
-    pub fn set_terminal(_program: &str) {}
-    pub fn open(_path: &Path) -> anyhow::Result<()> { anyhow::bail!("open not implemented on Linux yet") }
-    pub fn open_with(_path: &Path) -> anyhow::Result<()> { anyhow::bail!("open_with not implemented on Linux yet") }
-    pub fn open_with_dialog(_owner: isize, _path: &Path) -> anyhow::Result<()> {
-        anyhow::bail!("open_with_dialog not implemented on Linux yet")
+
+    /// The terminal chosen in Settings (a program, and a profile that Linux terminals have no common way to take).
+    static TERMINAL: Mutex<String> = Mutex::new(String::new());
+
+    pub fn set_terminal(program: &str, _profile: &str) {
+        *TERMINAL.lock().unwrap_or_else(|e| e.into_inner()) = program.trim().trim_matches('"').to_string();
     }
+
+    /// Starts a program detached from us, its output thrown away.
+    fn spawn(cmd: &mut Command) -> anyhow::Result<()> {
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = cmd.spawn()?;
+        // (reap it on a thread of its own, so no zombie stays behind)
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+
+    fn on_path(name: &str) -> Option<PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
+    }
+
+    /// Opens a file or folder with the desktop's default program (xdg-open).
+    pub fn open(path: &Path) -> anyhow::Result<()> {
+        spawn(Command::new("xdg-open").arg(path)).map_err(|e| anyhow::anyhow!("xdg-open {}: {e}", path.display()))
+    }
+
+    /// No desktop-neutral "Open with" chooser exists: the default program opens it.
+    pub fn open_with(path: &Path) -> anyhow::Result<()> {
+        open(path)
+    }
+
+    pub fn open_with_dialog<O>(_owner: O, path: &Path) -> anyhow::Result<()> {
+        open(path)
+    }
+
     pub fn properties(_path: &Path) -> anyhow::Result<()> { Ok(()) }
-    pub fn run_program(_program: &Path, _args: &str, _dir: Option<&Path>) -> anyhow::Result<()> {
-        anyhow::bail!("run_program not implemented on Linux yet")
+
+    pub fn run_program(program: &Path, args: &str, dir: Option<&Path>) -> anyhow::Result<()> {
+        let mut cmd = Command::new(program);
+        cmd.args(args.split_whitespace());
+        if let Some(d) = dir {
+            cmd.current_dir(d);
+        }
+        spawn(&mut cmd)
     }
-    pub fn open_terminal(_dir: &Path) -> anyhow::Result<()> { anyhow::bail!("open_terminal not implemented on Linux yet") }
-    pub fn open_terminal_admin(_dir: &Path) -> anyhow::Result<()> {
-        anyhow::bail!("open_terminal_admin not implemented on Linux yet")
+
+    /// The terminal to start: the one chosen in Settings, else $TERMINAL, else the first common one installed.
+    fn terminal() -> Option<PathBuf> {
+        let chosen = TERMINAL.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if !chosen.is_empty() {
+            let p = PathBuf::from(&chosen);
+            return if p.is_absolute() { Some(p) } else { on_path(&chosen) };
+        }
+        if let Some(t) = std::env::var("TERMINAL").ok().filter(|t| !t.is_empty()).and_then(|t| on_path(&t)) {
+            return Some(t);
+        }
+        ["konsole", "gnome-terminal", "kgx", "xfce4-terminal", "alacritty", "kitty", "foot", "wezterm", "ghostty", "xterm"].iter().find_map(|n| on_path(n))
     }
-    pub fn resolve_shell_path(_s: &str) -> Option<PathBuf> { None }
+
+    pub fn open_terminal(dir: &Path) -> anyhow::Result<()> {
+        let Some(t) = terminal() else { anyhow::bail!("no terminal program found (set one in Settings or $TERMINAL)") };
+        let mut cmd = Command::new(&t);
+        // (most terminals start in their own working folder; konsole and a few others also take it as an option)
+        match t.file_name().and_then(|n| n.to_str()).unwrap_or_default() {
+            "konsole" => {
+                cmd.arg("--workdir").arg(dir);
+            }
+            "gnome-terminal" | "xfce4-terminal" | "kgx" => {
+                cmd.arg(format!("--working-directory={}", dir.display()));
+            }
+            _ => {}
+        }
+        cmd.current_dir(dir);
+        spawn(&mut cmd)
+    }
+
+    /// A terminal "as administrator" has no single meaning here: an ordinary terminal opens, where sudo asks.
+    pub fn open_terminal_admin(dir: &Path) -> anyhow::Result<()> {
+        open_terminal(dir)
+    }
+
+    pub fn resolve_shell_path(s: &str) -> Option<PathBuf> {
+        let t = s.trim().trim_matches('"');
+        if let Some(rest) = t.strip_prefix("~/") {
+            return std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest));
+        }
+        let p = PathBuf::from(t);
+        p.is_absolute().then_some(p)
+    }
+
+    pub fn is_windows_terminal(_exe: &str) -> bool { false }
 }
 
 pub mod single_instance {
@@ -1673,6 +2183,19 @@ pub mod single_instance {
     pub fn send_to(_app: &str, _message: &str) -> bool { false }
     pub fn serve(_on_message: impl Fn(String) + Send + Sync + 'static) {}
     pub fn serve_app(_app: &str, _on_message: impl Fn(String) + Send + Sync + 'static) {}
+    pub fn elevated_copy_runs() -> bool { false }
+    pub fn notice(title: &str, text: &str) { log::warn!("{title}: {text}"); }
+    pub fn runs_elevated_elsewhere(_name: &str) -> bool { false }
+    pub fn wait_for_process(pid: u32) -> bool {
+        // gone when kill(pid, 0) says there is no such process
+        for _ in 0..600 {
+            if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        false
+    }
 }
 
 pub mod sta {
@@ -1705,9 +2228,16 @@ pub mod thumbs {
     pub fn keep_gdiplus_alive() {}
     pub fn folder_has_own_icon(_attrs: u32) -> bool { false }
     pub fn has_unique_icon(_ext: &str) -> bool { false }
-    pub fn picture_only(_path: &Path, _size: u32) -> Option<Bgra> { None }
-    pub fn get_image(_path: &Path, _size: u32, _kind: Kind) -> anyhow::Result<Bgra> {
-        anyhow::bail!("thumbnails not implemented on Linux yet")
+    /// A picture file's own thumbnail, decoded here (no desktop thumbnailer is asked yet).
+    pub fn picture_only(path: &Path, size: u32) -> Option<Bgra> {
+        crate::look::decode::decode_picture(path, size).ok()?.frames.into_iter().next().map(|(b, _)| b)
+    }
+    pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
+        match kind {
+            Kind::Icon => anyhow::bail!("file icons are not available on Linux yet"),
+            Kind::Thumbnail | Kind::ThumbnailOnly => picture_only(path, size)
+                .ok_or_else(|| anyhow::anyhow!("no thumbnail for {}", path.display())),
+        }
     }
 
     #[derive(Clone)]
@@ -1718,11 +2248,13 @@ pub mod thumbs {
         pub kind: Kind,
         pub urgent: bool,
         pub fit: Option<u32>,
+        pub keep_icon: bool,
+        queued: std::time::Instant,
     }
 
     impl Request {
         pub fn new(key: u64, path: PathBuf, size: u32, kind: Kind) -> Self {
-            Self { key, path, size, kind, urgent: false, fit: None }
+            Self { key, path, size, kind, urgent: false, fit: None, keep_icon: false, queued: std::time::Instant::now() }
         }
     }
 
@@ -1735,12 +2267,71 @@ pub mod thumbs {
         pub urgent: bool,
     }
 
-    pub struct ThumbPool;
-    impl ThumbPool {
-        pub fn new(_workers: usize, _on_done: impl Fn(Response) + Send + Sync + 'static) -> Self { Self }
-        pub fn request(&self, _req: Request) {}
-        pub fn clear(&self) {}
+    /// Workers that make thumbnails off the UI thread. The newest request is made first (what scrolled into view last), and
+    /// an urgent one before any other, as rf-win's pool does.
+    pub struct ThumbPool {
+        shared: Arc<PoolShared>,
     }
+
+    struct PoolShared {
+        queue: parking_lot::Mutex<Vec<Request>>,
+        wake: parking_lot::Condvar,
+    }
+
+    impl ThumbPool {
+        pub fn new(workers: usize, on_done: impl Fn(Response) + Send + Sync + 'static) -> Self {
+            Self::with_priority(workers, false, on_done)
+        }
+
+        pub fn with_priority(workers: usize, _foreground: bool, on_done: impl Fn(Response) + Send + Sync + 'static) -> Self {
+            let shared = Arc::new(PoolShared { queue: parking_lot::Mutex::new(Vec::new()), wake: parking_lot::Condvar::new() });
+            let on_done: Arc<dyn Fn(Response) + Send + Sync> = Arc::new(on_done);
+            for i in 0..workers.max(1) {
+                let (shared, on_done) = (Arc::downgrade(&shared), on_done.clone());
+                let _ = std::thread::Builder::new().name(format!("rf-thumbs-{i}")).spawn(move || {
+                    loop {
+                        let Some(pool) = shared.upgrade() else { return };
+                        let req = {
+                            let mut q = pool.queue.lock();
+                            loop {
+                                let urgent = q.iter().rposition(|r| r.urgent);
+                                if let Some(i) = urgent {
+                                    break Some(q.remove(i));
+                                }
+                                if let Some(r) = q.pop() {
+                                    break Some(r);
+                                }
+                                // (wakes now and then so that a dropped pool lets its workers end)
+                                if pool.wake.wait_for(&mut q, Duration::from_millis(500)).timed_out() {
+                                    break None;
+                                }
+                            }
+                        };
+                        drop(pool);
+                        let Some(req) = req else { continue };
+                        let waited = req.queued.elapsed();
+                        let start = std::time::Instant::now();
+                        let size = req.fit.map_or(req.size, |f| f.min(req.size).max(1));
+                        let image = get_image(&req.path, size, req.kind).ok().map(Arc::new);
+                        on_done(Response { key: req.key, image, dropped: false, waited, took: start.elapsed(), urgent: req.urgent });
+                    }
+                });
+            }
+            ThumbPool { shared }
+        }
+
+        pub fn request(&self, mut req: Request) {
+            req.queued = std::time::Instant::now();
+            self.shared.queue.lock().push(req);
+            self.shared.wake.notify_one();
+        }
+
+        pub fn clear(&self) {
+            self.shared.queue.lock().clear();
+        }
+    }
+    pub fn set_video_thumbnail(_f: fn(&Path, u32) -> Option<Bgra>) {}
+    pub fn stand_in(_is_dir: bool, _ext: &str) -> PathBuf { PathBuf::new() }
 }
 
 pub mod toast_post {
@@ -1867,7 +2458,7 @@ pub mod window {
     pub fn raise_above_owner(_hwnd: isize) {}
     pub fn owner_chain_topmost(_hwnd: isize) -> bool { false }
     pub fn enable(_hwnd: isize) {}
-    pub fn hand_foreground(_owner: isize) {}
+    pub fn hand_foreground(_owner: isize) -> (isize, bool) { (0, false) }
     pub fn bring_to_front(_hwnd: isize) {}
     pub fn bring_to_front_quietly(_hwnd: isize) {}
     pub fn is_foreground(_hwnd: isize) -> bool { true }
@@ -1877,4 +2468,7 @@ pub mod window {
     pub fn is_above(_a: isize, _b: isize) -> Option<bool> { None }
     pub fn exists(_hwnd: isize) -> bool { false }
     pub fn foreground() -> isize { 0 }
+    pub fn rect_of(_hwnd: isize) -> Option<[i32; 4]> { None }
+    pub fn set_click_through(_hwnd: isize) {}
+    pub fn set_cloaked(_hwnd: isize, _on: bool) {}
 }

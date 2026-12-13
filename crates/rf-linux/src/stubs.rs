@@ -77,6 +77,8 @@ pub mod bench {
         pub timed_out: bool,
         pub changes: Vec<f64>,
         pub process: String,
+        #[serde(default, skip_serializing)]
+        pub pid: u32,
     }
 
     #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -128,6 +130,10 @@ pub mod bench {
         let v = f();
         (v, InProcess { ms: t0.elapsed().as_secs_f64() * 1000.0, cpu_ms: 0.0, extra_mb: 0.0 })
     }
+    pub fn end_process(pid: u32, _exe: &std::path::Path) -> bool {
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) == 0 }
+    }
+    pub fn exe_version(_exe: &std::path::Path) -> Option<String> { None }
 }
 
 pub mod cert {
@@ -211,6 +217,7 @@ pub mod ctxmenu {
         Rename,
         Invoked(String),
         Custom(u32),
+        OpenLocation(PathBuf),
     }
 
     #[derive(Clone)]
@@ -279,9 +286,25 @@ pub mod default_fm {
     pub fn take_over_folders(_exe: &str, _classes: &str) -> anyhow::Result<()> {
         anyhow::bail!("default file manager registration is not implemented on Linux yet")
     }
+    pub fn is_shell_place(_place: &str) -> bool { false }
+    pub fn open_place_in_explorer(_place: &str) -> bool { false }
 }
 
-pub mod desktop {}
+pub mod desktop {
+    pub mod cover {
+        pub fn is_cover(_hwnd: isize) -> bool { false }
+    }
+    pub mod shared_delete {
+        pub const ARG: &str = "--delete-shared-desktop";
+        pub fn helper_main(_args: &[String]) -> i32 { 1 }
+    }
+    pub mod regnotify {
+        use std::sync::Arc;
+        /// Windows' registry has no Linux counterpart: nothing is watched.
+        pub struct RegWatch;
+        pub fn watch_keys_with(_keys: &[&'static str], _subtree: bool, _on_change: Arc<dyn Fn(&'static str) + Send + Sync>) -> RegWatch { RegWatch }
+    }
+}
 
 pub mod dialog_reg {
     pub const CLASSES: &str = "";
@@ -310,8 +333,12 @@ pub mod dnd {
             .is_some_and(|(a, b)| a.dev() == b.dev());
         if same_dev { Transfer::Move } else { Transfer::Copy }
     }
-    pub fn drag_out(_owner: isize, _ui_thread: u32, _paths: &[PathBuf]) -> anyhow::Result<()> { Ok(()) }
-    pub fn drag_out_copy_only(_owner: isize, _ui_thread: u32, _paths: &[PathBuf]) -> anyhow::Result<()> { Ok(()) }
+    /// What a drag ended in (Windows' DROPEFFECT: 0 none, 1 copy, 2 move, 4 link).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct DropEffect(pub u32);
+    /// Dragging files out to other programs is not wired up on Linux yet: the drag ends at once with no effect.
+    pub fn drag_out(_owner: isize, _ui_thread: u32, _paths: &[PathBuf]) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
+    pub fn drag_out_copy_only(_owner: isize, _ui_thread: u32, _paths: &[PathBuf]) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
     pub fn is_invalid_drop(sources: &[PathBuf], dest: &Path) -> bool {
         if sources.is_empty() {
             return true;
@@ -329,6 +356,8 @@ pub mod dnd {
     }
     pub fn set_plain_drag(_mode: u8) {}
     pub fn sweep_drag_images() {}
+    pub fn drag_asked() {}
+    pub fn our_drag_running() -> bool { false }
 }
 
 pub mod dock {
@@ -344,6 +373,10 @@ pub mod dock {
             }
         }
         pub fn set_radius(_r: f32) {}
+        pub const MARGIN_BOTTOM: f32 = 4.0;
+        pub const MIDDLE_HEIGHT: f32 = 72.0;
+        pub const SIDE_HEIGHT: f32 = 48.0;
+        pub fn px(logical: f32, scale: f32) -> i32 { (logical * scale).round() as i32 }
     }
     pub mod magnify {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -357,6 +390,8 @@ pub mod dock {
         pub fn monitor_of_window(_hwnd: isize) -> Option<isize> { None }
     }
     pub mod panel {
+        pub fn show_at(_hwnd: isize, _r: super::layout::Rect) -> bool { false }
+        pub fn hide(_hwnd: isize) {}
         pub fn any_button_down() -> bool { false }
         pub fn cursor() -> Option<(i32, i32)> { None }
         pub fn menu_orphaned(_outside: bool, _front_is_ours: bool, _ms: u64) -> bool { false }
@@ -381,12 +416,246 @@ pub mod dock {
     pub mod status_order {
         pub const DEFAULT: &[&str] = &[];
     }
+    pub mod size_live {
+
+        /// The smallest size the slider offers (%50).
+        pub const MIN: u16 = 500;
+        /// The biggest (%150).
+        pub const MAX: u16 = 1500;
+        /// The slider's step (%5).
+        pub const STEP: u16 = 50;
+        /// The dock as it always was.
+        pub const DEFAULT: u16 = 1000;
+        /// The last position of the slider (positions are 0..=POSITIONS).
+        pub const POSITIONS: u8 = ((MAX - MIN) / STEP) as u8;
+
+        /// The factor a value stands for.
+        pub fn factor(permille: u16) -> f32 {
+            f32::from(permille) / 1000.0
+        }
+
+        /// A number read from a file (or typed), cut to the range. NaN has no place on the line, so it reads as the default; the infinities
+        /// and everything else outside the range go to the near end (zero and negative numbers to the smallest size).
+        pub fn from_number(v: f64) -> u16 {
+            if v.is_nan() {
+                return DEFAULT;
+            }
+            // (cut before the cast: `as` saturates, but a huge float should not depend on that)
+            (v * 1000.0).round().clamp(f64::from(MIN), f64::from(MAX)) as u16
+        }
+
+        /// A stored value of the wire or a test, cut to the range.
+        pub fn clamp(permille: u16) -> u16 {
+            permille.clamp(MIN, MAX)
+        }
+
+        /// What the four names of the older setting meant.
+        pub fn from_legacy_name(name: &str) -> Option<u16> {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "small" => Some(850),
+                "medium" => Some(DEFAULT),
+                "large" => Some(1200),
+                "xlarge" => Some(1400),
+                _ => None,
+            }
+        }
+
+        /// The old name of a value that is exactly one of the four sizes. Those are still written as their names, so a file this version
+        /// saves at the default (or a size the old dropdown had) is the file the old version wrote and an older build reads it.
+        pub fn legacy_name(permille: u16) -> Option<&'static str> {
+            match permille {
+                850 => Some("small"),
+                DEFAULT => Some("medium"),
+                1200 => Some("large"),
+                1400 => Some("xlarge"),
+                _ => None,
+            }
+        }
+
+        /// The slider position (0..=POSITIONS) nearest to a value: what the thumb shows for a value between two steps.
+        pub fn position_of(permille: u16) -> u8 {
+            ((clamp(permille) - MIN + STEP / 2) / STEP) as u8
+        }
+
+        /// The value at a slider position (a position past the end is the end).
+        pub fn at_position(position: u8) -> u16 {
+            MIN + STEP * u16::from(position.min(POSITIONS))
+        }
+
+        /// The value shown next to the slider: "%100" in Turkish, "100%" in English. A value between two whole percents is rounded.
+        pub fn percent_text(permille: u16, turkish: bool) -> String {
+            let percent = (u32::from(permille) + 5) / 10;
+            if turkish { format!("%{percent}") } else { format!("{percent}%") }
+        }
+
+    }
+    pub mod size {
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+        /// The four sizes the setting offers. `Medium` is the dock as it always was.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+        pub enum DockSize {
+            Small,
+            #[default]
+            Medium,
+            Large,
+            XLarge,
+        }
+
+        impl DockSize {
+            pub const ALL: [DockSize; 4] = [DockSize::Small, DockSize::Medium, DockSize::Large, DockSize::XLarge];
+
+            /// The factor that multiplies every length of the dock.
+            pub const fn factor(self) -> f32 {
+                match self {
+                    DockSize::Small => 0.85,
+                    DockSize::Medium => 1.0,
+                    DockSize::Large => 1.2,
+                    DockSize::XLarge => 1.4,
+                }
+            }
+        }
+
+        /// The factor a caller may have been handed by something that is not a [`DockSize`] (a stale global, a test): anything that is not a
+        /// sensible positive number reads as the default, and the rest is kept between half and three times the default so a wrong value
+        /// cannot make the dock vanish or fill the screen.
+        pub fn sane(factor: f32) -> f32 {
+            if factor.is_finite() && factor > 0.0 { factor.clamp(0.5, 3.0) } else { 1.0 }
+        }
+
+        /// Device px per dock unit: the monitor's DPI scale times the dock's size factor. A broken DPI scale reads as 1.
+        pub fn unit(dpi_scale: f32, factor: f32) -> f32 {
+            let dpi = if dpi_scale.is_finite() && dpi_scale > 0.0 { dpi_scale } else { 1.0 };
+            dpi * sane(factor)
+        }
+
+
+    }
+    pub mod startlist {
+
+
+
+
+        use std::cmp::Ordering;
+
+
+        /// The Turkish alphabet in the order of CLDR's `tr` collation.
+        const TURKISH: &str = "abcçdefgğhıijklmnoöpqrsştuüvwxyz";
+
+        /// What a character sorts as, ahead of letters: symbols, then digits, then letters in the alphabet's order.
+        fn rank(c: char, turkish: bool) -> u32 {
+            let lower = fold_case(c, turkish);
+            if let Some(i) = if turkish { TURKISH.chars().position(|a| a == lower) } else { None } {
+                return 1_000 + i as u32;
+            }
+            if lower.is_ascii_digit() {
+                return 500 + lower as u32 - '0' as u32;
+            }
+            if lower.is_alphabetic() {
+                let base = strip_accent(lower);
+                if base.is_ascii_lowercase() {
+                    // the same slots as the Turkish letters of the same name, so a Turkish `c` and a Turkish `ç` are neighbours too
+                    let i = if turkish { TURKISH.chars().position(|a| a == base).unwrap_or(0) } else { base as usize - 'a' as usize };
+                    return 1_000 + i as u32;
+                }
+                // another alphabet: after the Latin letters, by code point
+                return 2_000 + lower as u32;
+            }
+            // spaces and punctuation, by code point, before the digits
+            (lower as u32).min(499)
+        }
+
+        /// Lower case by the language's rules: in Turkish `I` is the dotless `ı` and `İ` is the dotted `i`.
+        fn fold_case(c: char, turkish: bool) -> char {
+            match (c, turkish) {
+                ('I', true) => 'ı',
+                ('İ', _) => 'i',
+                _ => c.to_lowercase().next().unwrap_or(c),
+            }
+        }
+
+        /// A letter without its mark, for languages without that letter in their alphabet.
+        fn strip_accent(c: char) -> char {
+            match c {
+                'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+                'ç' => 'c',
+                'è' | 'é' | 'ê' | 'ë' => 'e',
+                'ì' | 'í' | 'î' | 'ï' | 'ı' => 'i',
+                'ñ' => 'n',
+                'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => 'o',
+                'ù' | 'ú' | 'û' | 'ü' => 'u',
+                'ý' | 'ÿ' => 'y',
+                'ş' => 's',
+                'ğ' => 'g',
+                other => other,
+            }
+        }
+
+        /// The sort key of a name: one rank per character. Names are compared by this first, so `Çalış` comes after `Cep` and before `Dosya`
+        /// in Turkish, and `ı` before `i`.
+        pub fn key(name: &str, turkish: bool) -> Vec<u32> {
+            name.trim().chars().map(|c| rank(c, turkish)).collect()
+        }
+
+        /// The order of two names.
+        pub fn compare(a: &str, b: &str, turkish: bool) -> Ordering {
+            key(a, turkish)
+                .cmp(&key(b, turkish))
+                // the same letters in a different case or with different marks: a stable, deterministic order
+                .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+                .then_with(|| a.cmp(b))
+        }
+
+
+    }
+    pub mod thin {
+        use super::layout::{MARGIN_BOTTOM, MIDDLE_HEIGHT, px};
+        pub const INTENT_SLACK: f32 = 5.0;
+        pub const INTENT_MS: u64 = 50;
+        /// Where the pointer has been resting, and since when.
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct Intent {
+            rest: Option<(i32, i32, u64)>,
+        }
+        impl Intent {
+            pub fn inside(&mut self, now: u64, x: i32, y: i32, slack: i32) -> bool {
+                match self.rest {
+                    Some((rx, ry, since)) if (x - rx).abs() <= slack && (y - ry).abs() <= slack => now.saturating_sub(since) >= INTENT_MS,
+                    _ => {
+                        self.rest = Some((x, y, now));
+                        false
+                    }
+                }
+            }
+            pub fn outside(&mut self) {
+                self.rest = None;
+            }
+        }
+        /// The band's thickness in device px (no dock runs on Linux; kept for the settings' arithmetic).
+        pub fn reserved_thickness(unit: f32, thin: bool) -> i32 {
+            if thin { px(24.0, unit) } else { px(MIDDLE_HEIGHT + MARGIN_BOTTOM, unit) }
+        }
+    }
+    pub mod island {
+        pub fn raise(_hwnd: isize) {}
+        pub fn make_popup(_hwnd: isize) -> anyhow::Result<()> { Ok(()) }
+    }
+    pub fn foreground_root() -> isize { 0 }
 }
 
-pub mod engine_guard {
-    pub fn shell_present() -> bool { true }
-    pub fn not_run_without_shell(_name: &str) -> bool { false }
-}
 
 pub mod ethernet {}
 
@@ -426,7 +695,7 @@ pub mod folder_custom {
     pub fn expand_env(s: &str) -> String { s.to_string() }
     pub fn folder_icon(_dir: &Path) -> Option<(String, i32)> { None }
     pub fn folder_icon_info(_dir: &Path) -> Option<FolderIcon> { None }
-    pub fn pick_icon(_owner: isize, _file: &str, _index: i32) -> Option<(String, i32)> { None }
+    pub fn pick_icon<O>(_owner: O, _file: &str, _index: i32) -> Option<(String, i32)> { None }
     pub fn set_folder_icon(_dir: &Path, _icon: Option<(&str, i32)>) -> anyhow::Result<()> { Ok(()) }
 }
 
@@ -447,6 +716,7 @@ pub mod ftp {
     pub fn make_dir(_url: &str, _name: &str) -> anyhow::Result<()> { anyhow::bail!("FTP not enabled yet") }
     pub fn rename(_url: &str, _new_name: &str) -> anyhow::Result<()> { anyhow::bail!("FTP not enabled yet") }
     pub fn wininet_message(e: &anyhow::Error) -> String { e.to_string() }
+    pub fn is_remote(_path: &std::path::Path) -> bool { false }
 }
 
 pub mod glass {
@@ -473,6 +743,37 @@ pub mod glass {
     pub fn set_freezable(_hwnd: isize, _on: bool) {}
     pub fn set_freeze_when_behind(_on: bool) {}
     pub fn pointer_over(_hwnd: isize) {}
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Shadow {
+        pub opacity: f32,
+        pub dy: f32,
+        pub blur: f32,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct GlassOptions {
+        pub dark: bool,
+        pub radius_px: Option<f32>,
+        pub cut_corners: bool,
+        pub shape: Option<[f32; 4]>,
+        pub shadow: Option<Shadow>,
+    }
+    impl GlassOptions {
+        pub const fn window(dark: bool) -> GlassOptions {
+            GlassOptions { dark, radius_px: None, cut_corners: false, shape: None, shadow: None }
+        }
+    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct LensSpec {
+        pub key: u64,
+        pub rect: [f32; 4],
+        pub clip: [f32; 4],
+        pub radius: f32,
+    }
+    pub fn attach_with(_hwnd: isize, _opts: GlassOptions) -> bool { false }
+    pub fn exclude_from_capture(_hwnd: isize, _on: bool) {}
+    pub fn lift_leftover_exclusion(_hwnd: isize) {}
+    pub fn set_lens(_hwnd: isize, _slot: u8, _lens: Option<LensSpec>, _animate: bool) {}
+    pub fn set_rim_cap(_hwnd: isize, _cap: Option<f32>) {}
 }
 
 pub mod hotkey {
@@ -504,9 +805,13 @@ pub mod indexer {
     pub fn running() -> bool { false }
     pub fn search(_query: &str, _under: &Path, _include_hidden: bool, _max: usize) -> Option<Vec<PathBuf>> { None }
     pub fn search_ranked(_query: &str, _under: &Path, _include_hidden: bool, _max: usize, _rank: &(dyn Fn(&str) -> Option<i32> + Sync)) -> Option<Vec<(i32, PathBuf)>> { None }
+    pub fn release_drive(_letter: char) -> usize { 0 }
 }
 
-pub mod inputlang {}
+pub mod inputlang {
+    pub const SETTINGS_ARG: &str = "--ime-settings";
+    pub fn settings_helper_main(_args: &[String]) -> i32 { 1 }
+}
 
 pub mod internet_shortcut {
     use std::path::Path;
@@ -545,6 +850,7 @@ pub mod keys {
     pub fn ctrl_down() -> bool { false }
     pub fn alt_down() -> bool { false }
     pub fn shifted_char(_vk: u16) -> Option<String> { None }
+    pub fn left_button_down() -> bool { false }
 }
 
 pub mod libraries {
@@ -658,6 +964,11 @@ pub mod network {
     pub fn network_shortcuts() -> Vec<(String, PathBuf)> { Vec::new() }
     pub fn map_drive_dialog(_owner: isize) {}
     pub fn disconnect_drive_dialog(_owner: isize) {}
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum SignInPlace { Drive(char), Share(String) }
+    pub fn sign_in_place(_path: &std::path::Path) -> Option<SignInPlace> { None }
+    pub fn sign_in(_place: &SignInPlace) -> bool { false }
+    pub fn sign_in_error(_message: &str) -> bool { false }
 }
 
 pub mod overlays {
@@ -709,19 +1020,22 @@ pub mod preview_host {
     pub fn is_playable(_path: &Path) -> bool { false }
     pub fn mf_decodes(_codec: &str) -> bool { false }
     pub fn begin_show(_hwnd: isize) -> u64 { 0 }
-    pub fn show_gen(_epoch: u64, _hwnd: isize, _path: &Path, _rect: [i32; 4], _colors: &Colors) -> bool { false }
-    pub fn reposition(_rect: [i32; 4]) {}
+    pub fn show_gen<R>(_epoch: u64, _hwnd: isize, _path: &Path, _rect: R, _colors: &Colors) -> bool { false }
+    pub fn reposition<R>(_rect: R) {}
     pub fn hide() {}
     pub fn detach_for_hide() {}
     pub fn detach_from(_hwnd: isize) {}
     pub fn set_media_events(_cb: impl Fn(MediaEvent) + Send + 'static) {}
-    pub fn media_play(_hwnd: isize, _path: &Path, _rect: Option<[i32; 4]>) {}
-    pub fn media_play_from(_hwnd: isize, _path: &Path, _rect: Option<[i32; 4]>, _from: Option<f64>) {}
+    pub fn media_play(_hwnd: isize, _path: &Path, _rect: Option<rf_win32_compat::Win32::Foundation::RECT>) {}
+    pub fn media_play_from(_hwnd: isize, _path: &Path, _rect: Option<rf_win32_compat::Win32::Foundation::RECT>, _from: Option<f64>) {}
     pub fn media_pause() {}
     pub fn media_toggle() -> Option<bool> { None }
     pub fn media_seek(_fraction: f64) {}
-    pub fn media_reposition(_rect: [i32; 4]) {}
+    pub fn media_reposition<R>(_rect: R) {}
     pub fn media_state() -> Option<MediaState> { None }
+    pub fn host_exists() -> bool { false }
+    pub fn release_paths(_paths: &[std::path::PathBuf], _wait: std::time::Duration) -> bool { true }
+    pub fn set_holes<R>(_holes: Vec<R>) {}
 }
 
 pub mod propcols {
@@ -796,6 +1110,10 @@ pub mod propcols {
         _on_result: impl FnMut(T, Result<Vec<PropCell>, ReadFail>),
     ) -> BatchEnd {
         BatchEnd::Finished
+    }
+    /// Whether the file's properties may be read at all (a folder's may not).
+    pub fn precheck(attributes: u32) -> Result<(), ReadFail> {
+        if attributes & 0x10 != 0 { Err(ReadFail::Unavailable) } else { Ok(()) }
     }
 }
 
@@ -982,6 +1300,7 @@ pub mod shell_switch {
     pub fn is_on(_guard: &Path) -> bool { false }
     pub fn set(_guard: &Path, _on: bool) -> anyhow::Result<()> { Ok(()) }
     pub fn guard_next_to(_exe: &Path) -> Option<PathBuf> { None }
+    pub fn undo_for_uninstall() -> bool { false }
 }
 
 pub mod shell_window {
@@ -1008,6 +1327,7 @@ pub mod shellfolder {
         pub fs_path: Option<PathBuf>,
         pub size: Option<u64>,
         pub modified_ms: Option<i64>,
+        pub created_ms: Option<i64>,
     }
     pub fn is_namespace_name(_s: &str) -> bool { false }
     pub fn browsable(_s: &str) -> Option<Place> { None }
@@ -1022,7 +1342,17 @@ pub mod shellfolder {
     pub fn last_segment(parsing: &str) -> &str { parsing.rsplit('/').next().unwrap_or(parsing) }
 }
 
-pub mod shellhost {}
+pub mod shellhost {
+    pub mod ready {
+        pub const VAR: &str = "RUSTYFILES_SHELL_READY_EVENT";
+    }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ShellMode { Beside, Shell }
+    pub mod mode {
+        pub use super::ShellMode;
+        pub fn detect() -> ShellMode { ShellMode::Beside }
+    }
+}
 
 pub mod shortcut {
     use std::path::{Path, PathBuf};
@@ -1057,6 +1387,9 @@ pub mod shortcut {
     pub fn details(_path: &Path) -> anyhow::Result<Details> { Ok(Details::default()) }
     pub fn save(_path: &Path, _d: &Details) -> anyhow::Result<()> { Ok(()) }
     pub fn hotkey_text(_hotkey: u16) -> String { String::new() }
+    pub fn is_access_denied(e: &anyhow::Error) -> bool {
+        e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied))
+    }
 }
 
 pub mod signature {
@@ -1083,6 +1416,7 @@ pub mod snip {}
 
 pub mod sound {
     pub fn notify() {}
+    pub fn error() {}
 }
 
 pub mod startup {}
@@ -1126,7 +1460,9 @@ pub mod sysparams {
 }
 
 pub mod sysstatus {}
-pub mod taskbar_autohide {}
+pub mod taskbar_autohide {
+    pub fn release(_exe: &std::path::Path) {}
+}
 pub mod taskbar_hide {}
 
 pub mod taskbar_progress {
@@ -1135,7 +1471,31 @@ pub mod taskbar_progress {
     pub fn set(_hwnd: isize, _state: State) {}
 }
 
-pub mod tasklist {}
+pub mod tasklist {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Changes {
+        pub list: bool,
+        pub titles: bool,
+        pub active: bool,
+    }
+    pub struct TaskWatch {
+        _private: (),
+    }
+    pub fn watch(_on_change: impl Fn(Changes) + Send + 'static) -> anyhow::Result<TaskWatch> {
+        anyhow::bail!("the task list is not available on Linux")
+    }
+    pub fn processes_with_task_windows(_exe: &std::path::Path) -> Vec<u32> { Vec::new() }
+    #[derive(Clone, Debug)]
+    pub struct Task {
+        pub hwnd: isize,
+        pub title: String,
+        pub pid: u32,
+        pub exe: Option<std::path::PathBuf>,
+        pub app_id: Option<String>,
+        pub minimized: bool,
+    }
+    pub fn tasks() -> Vec<Task> { Vec::new() }
+}
 pub mod toasts {}
 
 pub mod tray {

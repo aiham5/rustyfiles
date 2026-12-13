@@ -13,11 +13,22 @@ pub mod image;
 pub mod info;
 pub mod markdown;
 pub mod pdf;
+#[cfg(windows)]
 pub mod rd_video;
 pub(crate) mod rtl_markdown;
 pub mod text;
 mod text_select;
+#[cfg(windows)]
 pub mod video;
+/// Video playback leans on Windows' decoders and windows; on Linux there is no video viewer yet, only the probe the thumbnails use.
+#[cfg(not(windows))]
+pub mod video {
+    /// MPEG-TS: 0x47 at the start of each 188-byte (or 192-byte, with a 4-byte timestamp) packet.
+    pub(crate) fn is_transport_stream(head: &[u8]) -> bool {
+        let synced = |start: usize, step: usize| (0..3).all(|k| head.get(start + k * step) == Some(&0x47));
+        synced(0, 188) || synced(4, 192)
+    }
+}
 pub mod zoom;
 
 use super::viewer::Viewer;
@@ -25,6 +36,7 @@ use super::viewer::Viewer;
 pub fn all() -> Vec<Box<dyn Viewer>> {
     vec![
         Box::new(image::ImageViewer::default()),
+        #[cfg(windows)]
         Box::new(video::VideoViewer::default()),
         Box::new(pdf::PdfViewer::default()),
         // (before the archive viewer: a docx is a zip, and equal priorities go in this order)

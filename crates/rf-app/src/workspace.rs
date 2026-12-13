@@ -7502,7 +7502,7 @@ fn code_on_path() -> Option<PathBuf> {
 /// Opens `dir` in the user's editor (`ide` path, else VS Code's `code` launcher).
 pub fn open_in_ide(dir: PathBuf, ide: String) {
     std::thread::spawn(move || {
-        use std::os::windows::process::CommandExt;
+        use crate::winext::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let r = if ide.is_empty() {
             // "automatic": the first of the editors we know that is installed (`rf_win::editors`; looked for here, on this thread)
@@ -7844,7 +7844,7 @@ mod archiver_drop_tests {
         std::fs::write(old.join("big.bin"), b"x").unwrap();
         let two_days = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
         {
-            use std::os::windows::fs::OpenOptionsExt;
+            use crate::winext::fs::OpenOptionsExt;
             // (a folder opens only with FILE_FLAG_BACKUP_SEMANTICS; FILE_WRITE_ATTRIBUTES is what setting its time needs)
             std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(&old).unwrap().set_modified(two_days).unwrap();
         }

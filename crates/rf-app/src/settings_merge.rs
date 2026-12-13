@@ -240,8 +240,10 @@ pub fn save_tracked(cell: &BaselineCell, path: &Path, mine: Table, default_base:
 /// A mutex shared by every process of the user's session that saves this file, so that two saves do not read-modify-write at the
 /// same moment. Waits at most three seconds; if it cannot be had the save goes on without it (the window for a lost change is the few
 /// milliseconds between a read and a rename, against a settings file that would never be saved at all).
+#[cfg(windows)]
 struct FileLock(windows::Win32::Foundation::HANDLE);
 
+#[cfg(windows)]
 impl FileLock {
     fn acquire(path: &Path) -> Option<FileLock> {
         use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
@@ -265,6 +267,7 @@ impl FileLock {
     }
 }
 
+#[cfg(windows)]
 impl Drop for FileLock {
     fn drop(&mut self) {
         use windows::Win32::Foundation::CloseHandle;
@@ -272,6 +275,32 @@ impl Drop for FileLock {
         unsafe {
             let _ = ReleaseMutex(self.0);
             let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Elsewhere the same lock is an advisory `flock` on a file beside the settings file, released when the file is closed.
+#[cfg(not(windows))]
+struct FileLock(#[allow(dead_code)] std::fs::File);
+
+#[cfg(not(windows))]
+impl FileLock {
+    fn acquire(path: &Path) -> Option<FileLock> {
+        use std::os::fd::AsRawFd;
+        let mut name = path.as_os_str().to_owned();
+        name.push(".lock");
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(std::path::PathBuf::from(name)).ok()?;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            // SAFETY: the descriptor is the open file's, alive for the call
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Some(FileLock(file));
+            }
+            if std::time::Instant::now() >= until {
+                log::warn!("settings: the save lock could not be had in 3 s; saving without it");
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
 }

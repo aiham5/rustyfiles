@@ -8,6 +8,26 @@
 
 pub mod platform;
 mod stubs;
+mod engine;
+pub mod trash;
+mod extra;
+pub use extra::*;
+
+// rf-win modules that use no Windows API, shared with it as they are.
+#[path = "../../rf-win/src/engine_guard.rs"]
+pub mod engine_guard;
+#[path = "../../rf-win/src/tr.rs"]
+pub mod tr;
+#[path = "../../rf-win/src/sftp.rs"]
+pub mod sftp;
+#[path = "../../rf-win/src/thumb_disk.rs"]
+pub mod thumb_disk;
+#[path = "../../rf-win/src/embedded_thumb.rs"]
+pub mod embedded_thumb;
+#[path = "../../rf-win/src/convert.rs"]
+pub mod convert;
+#[path = "../../rf-win/src/convert_documents.rs"]
+pub mod convert_documents;
 
 pub use platform::*;
 pub use stubs::*;

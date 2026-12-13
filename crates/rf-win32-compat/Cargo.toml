@@ -1,0 +1,9 @@
+[package]
+name = "rf-win32-compat"
+description = "The handful of Win32 calls the app makes for input state and window geometry, answered neutrally off Windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

@@ -190,6 +190,7 @@ fn match_tag(tag: &str) -> Lang {
 }
 
 /// The Windows UI language's best translation (English when there is none).
+#[cfg(windows)]
 fn system_lang() -> Lang {
     use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
     let mut buf = [0u16; 85];
@@ -198,6 +199,16 @@ fn system_lang() -> Lang {
         return Lang::En;
     }
     match_tag(&String::from_utf16_lossy(&buf[..n as usize - 1]))
+}
+#[cfg(not(windows))]
+/// The desktop's language (LC_ALL, LC_MESSAGES or LANG, as "de_AT.UTF-8") and its best translation.
+fn system_lang() -> Lang {
+    let tag = ["LC_ALL", "LC_MESSAGES", "LANG"].iter().filter_map(|v| std::env::var(v).ok()).find(|v| !v.is_empty()).unwrap_or_default();
+    let tag = tag.split(['.', '@']).next().unwrap_or("").replace('_', "-");
+    if tag.is_empty() || tag == "C" || tag == "POSIX" {
+        return Lang::En;
+    }
+    match_tag(&tag)
 }
 
 // 0 = Tr, 1 = En, 2 + i = LOCALES[i] (resolved; never System).

@@ -1016,7 +1016,7 @@ pub(crate) fn folder_keeps_shell_icon(dir: &Path, e: &Entry) -> bool {
 fn folder_has_custom_icon_on_disk(path: &Path) -> bool {
     #[cfg(target_os = "windows")]
     let marked = std::fs::metadata(path).is_ok_and(|m| {
-        use std::os::windows::fs::MetadataExt;
+        use crate::winext::fs::MetadataExt;
         folder_has_own_icon(m.file_attributes())
     });
     #[cfg(not(target_os = "windows"))]

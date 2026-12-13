@@ -122,11 +122,17 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 /// This process's CPU priority below normal: a long conversion gives way to what the user is doing.
+#[cfg(windows)]
 fn lower_priority() {
     use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
     unsafe {
         let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
     }
+}
+#[cfg(not(windows))]
+fn lower_priority() {
+    // a long conversion gives way to what the user is doing
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 5) };
 }
 
 /// The exe started as the helper: this program's own, unless a test names the real one.
@@ -155,7 +161,7 @@ fn parse_line(line: &str) -> Option<Line> {
 /// Converts one file in a helper. `progress(0..=1)` as it goes. `Ok(None)`: `cancel` was set, the helper was ended and its
 /// half-written file removed.
 pub fn convert_one(source: &Path, format: AudioFormat, options: &AudioOptions, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> anyhow::Result<Option<PathBuf>> {
-    use std::os::windows::process::CommandExt;
+    use crate::winext::process::CommandExt;
     use std::process::{Command, Stdio};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     // (a test names the built rustyfiles.exe: its own exe is the test harness)

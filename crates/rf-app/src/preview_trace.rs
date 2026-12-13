@@ -39,6 +39,7 @@ pub fn mark(text: &str) {
 }
 
 /// (idle, kernel + user) CPU time of the whole machine, in 100 ns units.
+#[cfg(windows)]
 fn cpu_times() -> Option<(u64, u64)> {
     use windows::Win32::Foundation::FILETIME;
     use windows::Win32::System::Threading::GetSystemTimes;
@@ -46,6 +47,14 @@ fn cpu_times() -> Option<(u64, u64)> {
     unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).ok()? };
     let n = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
     Some((n(idle), n(kernel) + n(user)))
+}
+#[cfg(not(windows))]
+fn cpu_times() -> Option<(u64, u64)> {
+    // the first line of /proc/stat: cpu user nice system idle iowait irq softirq steal ...
+    let s = std::fs::read_to_string("/proc/stat").ok()?;
+    let v: Vec<u64> = s.lines().next()?.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+    let idle = v.get(3).copied()? + v.get(4).copied().unwrap_or(0);
+    Some((idle, v.iter().sum()))
 }
 
 /// How busy the whole machine was between two readings of `cpu_times`, in percent.
@@ -58,6 +67,7 @@ fn busy_percent(from: Option<(u64, u64)>) -> String {
 
 /// How this process was started: its priority class and whether Windows throttles it (the dialog is a process
 /// started by another program, which may be running at a lower class, and a throttled one runs on slow cores).
+#[cfg(windows)]
 pub fn process_facts(what: &str) {
     if !on() {
         return;
@@ -75,6 +85,14 @@ pub fn process_facts(what: &str) {
             st.ControlMask, st.StateMask
         ));
     }
+}
+#[cfg(not(windows))]
+pub fn process_facts(what: &str) {
+    if !on() {
+        return;
+    }
+    let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    mark(&format!("{what}: process nice value {nice}"));
 }
 
 /// What the pane has done for the current target.

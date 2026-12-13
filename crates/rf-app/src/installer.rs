@@ -50,15 +50,18 @@ pub fn applies_update_at_start(first_arg: Option<&str>, packaged: bool) -> bool 
 /// First thing in `main`: Velopack's install / update / uninstall hooks run here and exit.
 pub fn startup() {
     let first = std::env::args().nth(1);
-    VelopackApp::build()
-        .set_auto_apply_on_startup(applies_update_at_start(first.as_deref(), rf_win::package::is_packaged()))
+    #[allow(unused_mut)]
+    let mut app = VelopackApp::build().set_auto_apply_on_startup(applies_update_at_start(first.as_deref(), rf_win::package::is_packaged()));
+    // (the install / update / uninstall hooks are Windows' only: Linux packages have their own)
+    #[cfg(windows)]
+    let mut app = app
         .on_after_install_fast_callback(|_| {
             after_install_or_update();
             dialogs_on_by_default();
         })
         .on_after_update_fast_callback(|_| after_install_or_update())
-        .on_before_uninstall_fast_callback(|_| before_uninstall())
-        .run();
+        .on_before_uninstall_fast_callback(|_| before_uninstall());
+    app.run();
 }
 
 /// Registrations that are on follow this install: the default file manager, DirectLook's start

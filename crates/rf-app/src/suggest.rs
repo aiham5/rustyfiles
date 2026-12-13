@@ -93,6 +93,10 @@ pub fn due(s: &Settings, f: &Facts) -> Option<Tip> {
     if !s.quick_setup_closed {
         return None;
     }
+    // the rest are Windows' own: Explorer, the taskbar
+    if !cfg!(windows) {
+        return None;
+    }
     let days = (f.now_ms - s.first_start_ms) / DAY_MS;
     let after = |t: Tip, d: i64| (days >= d && !settled(t, s, f)).then_some(t);
     if f.file_manager {
@@ -106,6 +110,9 @@ pub fn due(s: &Settings, f: &Facts) -> Option<Tip> {
 /// Something on screen showed that a tip would help: it waits for its turn (once).
 pub fn note_wanted(t: Tip, s: &mut Settings) {
     if !s.tips_done.iter().any(|d| d == t.key()) && !s.tips_waiting.iter().any(|w| w == t.key()) {
+        if !cfg!(windows) && t != Tip::Background {
+            return;
+        }
         s.tips_waiting.push(t.key().to_string());
     }
 }
@@ -149,6 +156,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "these tips are about Explorer and the taskbar")]
     fn nothing_on_the_first_days_and_the_file_manager_first() {
         assert_eq!(due(&used_for(0, 3), &at(NOW)), None, "a new install has Quick setup, no tip");
         assert_eq!(due(&used_for(2, 5), &at(NOW)), Some(Tip::FileManager));
@@ -162,6 +170,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "these tips are about Explorer and the taskbar")]
     fn a_tip_comes_once_and_the_next_waits_a_day() {
         let mut s = used_for(5, 20);
         assert_eq!(due(&s, &at(NOW)), Some(Tip::FileManager));
@@ -171,6 +180,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "these tips are about Explorer and the taskbar")]
     fn a_tip_asked_for_on_screen_comes_first_but_never_beside_another_strip_or_a_copy() {
         let mut s = used_for(5, 20);
         note_wanted(Tip::Archives, &mut s);
@@ -185,6 +195,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "these tips are about Explorer and the taskbar")]
     fn quick_setup_open_keeps_the_dated_tips_away_and_the_switch_keeps_all_away() {
         let mut s = used_for(5, 20);
         s.quick_setup_closed = false;
@@ -315,6 +326,10 @@ impl Item {
 
     /// Shown at all: the dialogs need their DLL beside the program, the administrator switch a feature that uses it.
     fn offered(self, n: &Now) -> bool {
+        // off Windows only running in the background means anything: the rest are Explorer's, the taskbar's or Windows' own
+        if !cfg!(windows) {
+            return self == Item::Background;
+        }
         match self {
             Item::Dialogs => n.has_dialog_dll || n.dialogs,
             Item::Admin => crate::admin_helper::OFFERED || n.admin,
@@ -415,7 +430,9 @@ fn turn(item: Item, on: bool, cx: &mut App) {
 
 /// Whether Home shows Quick setup.
 pub fn quick_setup_shown(cx: &App) -> bool {
-    !cx.global::<Settings>().quick_setup_closed
+    let s = cx.global::<Settings>();
+    // off Windows its one row is running in the background, shown only while that is off
+    !s.quick_setup_closed && (cfg!(windows) || !s.run_in_background)
 }
 
 /// Quick setup, at the top of Home: what makes the most of rustyfiles, each a click away; closed with its ✕.

@@ -256,7 +256,7 @@ fn row(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
     shell(p).child(card_body(p, e.icon, e.title.into(), Some(e.desc.into()), Some(control))).into_any_element()
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use std::collections::HashSet;
 

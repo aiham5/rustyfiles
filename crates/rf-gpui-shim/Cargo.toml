@@ -1,0 +1,9 @@
+[package]
+name = "rf-gpui-shim"
+description = "The few public items of rustyfiles' GPUI Windows fork, for platforms that use upstream GPUI's own backend (Linux)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

@@ -127,6 +127,7 @@ fn percent_encode_path(s: &str) -> String {
 fn target_of(href: &str) -> String {
     let h = href.trim();
     match h.strip_prefix("file:///").or_else(|| h.strip_prefix("FILE:///")) {
+        Some(rest) if !cfg!(windows) => format!("/{}", percent_decode(rest)),
         Some(rest) => percent_decode(rest).replace('/', "\\"),
         None => match h.strip_prefix("file://") {
             // a share: file://server/share

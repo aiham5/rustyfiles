@@ -85,6 +85,17 @@ impl AudioSink for NullSink {
 
 pub use wasapi::wasapi_sink;
 
+#[cfg(not(windows))]
+mod wasapi {
+    use super::AudioSink;
+
+    /// No native audio output outside Windows yet: the caller falls back to a silent sink.
+    pub fn wasapi_sink() -> anyhow::Result<Box<dyn AudioSink>> {
+        anyhow::bail!("audio output is not available on this platform yet")
+    }
+}
+
+#[cfg(windows)]
 mod wasapi {
     use super::AudioSink;
     use anyhow::Context;

@@ -4,7 +4,15 @@ mod audio_out;
 mod clock;
 mod convert;
 mod player;
+#[cfg(windows)]
 mod png;
+#[cfg(not(windows))]
+#[path = "png_other.rs"]
+mod png;
+#[cfg(windows)]
+mod present;
+#[cfg(not(windows))]
+#[path = "present_other.rs"]
 mod present;
 mod source;
 mod stream;

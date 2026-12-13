@@ -28,6 +28,7 @@ const ASK_FOR_SECS: u64 = 20;
 /// The key files tried from `~/.ssh`, in OpenSSH's order.
 const KEY_FILES: [&str; 3] = ["id_ed25519", "id_ecdsa", "id_rsa"];
 /// Windows' OpenSSH agent.
+#[cfg(windows)]
 const AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,7 +78,7 @@ impl SftpUrl {
 
     /// The user signed in as: the address's, or the Windows user's name as OpenSSH takes it.
     pub fn user_name(&self) -> String {
-        self.user.clone().or_else(|| std::env::var("USERNAME").ok()).unwrap_or_default()
+        self.user.clone().or_else(|| std::env::var("USERNAME").or_else(|_| std::env::var("USER")).ok()).unwrap_or_default()
     }
 
     /// What one connection is kept and asked about under: `user@host:port`.
@@ -329,7 +330,12 @@ async fn sign_in(handle: &mut client::Handle<Client>, user: &str) -> SignedIn {
         }
     }
     let rsa_hash = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
-    if let Ok(mut agent) = russh::keys::agent::client::AgentClient::connect_named_pipe(AGENT_PIPE).await
+    // (Windows' OpenSSH agent listens on a named pipe; elsewhere the agent is the one SSH_AUTH_SOCK names)
+    #[cfg(windows)]
+    let agent = russh::keys::agent::client::AgentClient::connect_named_pipe(AGENT_PIPE).await;
+    #[cfg(unix)]
+    let agent = russh::keys::agent::client::AgentClient::connect_env().await;
+    if let Ok(mut agent) = agent
         && let Ok(ids) = agent.request_identities().await
     {
         for id in ids {

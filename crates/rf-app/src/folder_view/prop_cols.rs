@@ -1180,7 +1180,7 @@ pub(super) fn plain_local_path(p: &Path) -> bool {
     !crate::archive_view::is_browsable_path(p) && !rf_win::ftp::is_ftp(p) && !rf_win::localized::is_network(p)
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;

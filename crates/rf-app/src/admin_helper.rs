@@ -14,7 +14,7 @@ use crate::t;
 /// Whether the switch is shown in Settings: not before a feature uses the helper (an on switch that unlocks nothing would only
 /// ask for administrator rights for nothing). Debug builds show it all the same, for trying the set-up itself. True since Disk usage
 /// reads a hard disk's file table through the helper (#1155).
-pub const OFFERED: bool = true;
+pub const OFFERED: bool = cfg!(windows);
 
 /// Whether the helper's task is there for this user.
 pub static ON: AtomicBool = AtomicBool::new(false);
@@ -127,6 +127,7 @@ fn turn(on: bool) -> Outcome {
 
 /// The biggest record number taken from the helper's answer: a table of this many records is some 2.4 GB in memory already (a C: drive
 /// has about five million). A larger number is a damaged answer, not a volume.
+#[cfg(windows)]
 const MAX_RECORD: u32 = 100_000_000;
 
 /// Disk usage's first try (#1155): the folder's tree from the volume's file table, asked of the helper. `None` whenever it is not
@@ -135,6 +136,7 @@ const MAX_RECORD: u32 = 100_000_000;
 /// request, a wrong or slow or cut answer, a cancel. Blocks: runs on the scan's own thread.
 ///
 /// Only the drive letter goes to the helper; it answers names, sizes and folders of that volume, and the tree is cut from it here.
+#[cfg(windows)]
 pub fn fast_tree(root: &std::path::Path, cancel: &AtomicBool, progress: &rf_win::diskusage::Progress) -> Option<rf_win::diskusage::DiskTree> {
     use rf_win::mft::{Name, Record, Table};
     if !ON.load(Ordering::Relaxed) {
@@ -176,6 +178,10 @@ pub fn fast_tree(root: &std::path::Path, cancel: &AtomicBool, progress: &rf_win:
     let tree = rf_win::diskusage::DiskTree::from_mft(root, &table, cancel, progress);
     log::info!("disk usage: {letter}: from the file table, {} entries, helper {read:?}, tree {:?}", table.links.len(), started.elapsed());
     tree
+}
+#[cfg(not(windows))]
+pub fn fast_tree(_root: &std::path::Path, _cancel: &AtomicBool, _progress: &rf_win::diskusage::Progress) -> Option<rf_win::diskusage::DiskTree> {
+    None
 }
 
 /// Saves an all-users `.lnk` shortcut through the administrator helper when the switch is on.

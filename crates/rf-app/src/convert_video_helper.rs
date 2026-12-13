@@ -83,11 +83,17 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
+#[cfg(windows)]
 fn lower_priority() {
     use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
     unsafe {
         let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
     }
+}
+#[cfg(not(windows))]
+fn lower_priority() {
+    // a long conversion gives way to what the user is doing
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 5) };
 }
 
 #[cfg(test)]

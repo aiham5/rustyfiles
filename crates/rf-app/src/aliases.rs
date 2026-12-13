@@ -44,6 +44,9 @@ fn resolve_in(text: &str, list: &[(String, PathBuf)]) -> Option<String> {
     let (_, path) = list.iter().find(|(n, _)| n.eq_ignore_ascii_case(name) || n.to_lowercase() == name.to_lowercase())?;
     let base = path.to_string_lossy();
     let base = base.trim_end_matches(['\\', '/']);
+    if !cfg!(windows) {
+        return Some(if sub.is_empty() { format!("{base}/") } else { format!("{base}{}", sub.replace('\\', "/")) });
+    }
     Some(if sub.is_empty() { format!("{base}\\") } else { format!("{base}{}", sub.replace('/', "\\")) })
 }
 

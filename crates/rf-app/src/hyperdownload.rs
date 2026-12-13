@@ -69,7 +69,7 @@ pub fn register_host_with(settings: &crate::settings::Settings) {
         cmd.arg("--register");
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
+            use crate::winext::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
@@ -84,6 +84,7 @@ pub fn register_host_with(settings: &crate::settings::Settings) {
     if std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap_or_default()).is_err() || test_copy {
         return;
     }
+    #[cfg(windows)]
     for key in HOST_KEYS {
         if let Ok(k) = windows_registry::CURRENT_USER.create(format!("{key}\\{HOST_NAME}")) {
             let _ = k.set_string("", manifest_path.to_string_lossy().as_ref());
@@ -121,7 +122,7 @@ pub fn unregister_host() {
         cmd.arg("--unregister");
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
+            use crate::winext::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
@@ -133,6 +134,7 @@ pub fn unregister_host() {
             }
         }
     }
+    #[cfg(windows)]
     for key in HOST_KEYS {
         // (opened for writing: `open` alone gives a read-only key, and removing under it failed quietly)
         if let Ok(k) = windows_registry::CURRENT_USER.options().read().write().open(key) {
@@ -179,6 +181,7 @@ fn in_folder(path: &Path, folder: Option<&str>) -> bool {
 }
 
 /// A program's path from Windows' "App Paths" (the user's entry first, then the machine's), when the file is there.
+#[cfg(windows)]
 fn app_path(exe: &str) -> Option<PathBuf> {
     let key = format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}");
     [windows_registry::CURRENT_USER, windows_registry::LOCAL_MACHINE]
@@ -186,6 +189,23 @@ fn app_path(exe: &str) -> Option<PathBuf> {
         .find_map(|root| root.open(&key).ok()?.get_string("").ok())
         .map(|p| PathBuf::from(p.trim().trim_matches('"')))
         .filter(|p| p.is_file())
+}
+
+#[cfg(not(windows))]
+fn app_path(exe: &str) -> Option<PathBuf> {
+    // the browser's program on the PATH, by its name without ".exe" (chrome.exe -> google-chrome or chrome ...)
+    let stem = exe.trim_end_matches(".exe");
+    let names: &[&str] = match stem {
+        "chrome" => &["google-chrome-stable", "google-chrome", "chromium"],
+        "msedge" => &["microsoft-edge-stable", "microsoft-edge"],
+        "brave" => &["brave-browser", "brave"],
+        "browser" => &["yandex-browser"],
+        "vivaldi" => &["vivaldi-stable", "vivaldi"],
+        "opera" => &["opera"],
+        _ => &[],
+    };
+    let path = std::env::var_os("PATH")?;
+    names.iter().find_map(|n| std::env::split_paths(&path).map(|d| d.join(n)).find(|p| p.is_file()))
 }
 
 /// Shows a download HyperDownload already has (handed over by the browser) as a card, into the Downloads folder.
@@ -298,7 +318,7 @@ pub fn connect() -> Result<Rpc, Unavailable> {
     cmd.arg("serve").arg("--data").arg(&dir).arg("--downloads").arg(&downloads);
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
+        use crate::winext::process::CommandExt;
         // no console window; not tied to this process (it goes on with the downloads when rustyfiles closes)
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const DETACHED_PROCESS: u32 = 0x0000_0008;

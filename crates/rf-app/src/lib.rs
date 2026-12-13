@@ -1,5 +1,18 @@
 //! rustyfiles ve DirectLook'un ortak kodu; iki program da bu kütüphaneyi kullanır.
 
+// The Linux platform layer mirrors rf-win's API, so the app's `rf_win::…` paths reach it unchanged.
+#[cfg(target_os = "linux")]
+extern crate rf_linux as rf_win;
+// The few one-line Win32 queries (key state, cursor, window geometry), answered neutrally off Windows.
+#[cfg(not(windows))]
+extern crate rf_win32_compat as windows;
+// `std::os::windows` extension traits; on other systems, stand-ins that accept and ignore the Windows-only knobs.
+#[cfg(windows)]
+pub(crate) use std::os::windows as winext;
+#[cfg(not(windows))]
+#[path = "winext_other.rs"]
+pub(crate) mod winext;
+
 mod actions;
 mod admin_helper;
 mod torrent_choice;
@@ -37,6 +50,11 @@ mod conflict_dialog;
 mod ctx_menu;
 mod disk_dupes;
 mod disk_usage;
+#[cfg(windows)]
+pub mod dock;
+// On Linux the desktop environment has its own panel, so only the dock's settings parts are built.
+#[cfg(not(windows))]
+#[path = "dock_other.rs"]
 pub mod dock;
 mod desktop_page;
 mod dock_page;
@@ -66,7 +84,19 @@ mod layouts;
 pub mod look;
 mod image_cache;
 pub mod video_thumb;
+#[cfg(windows)]
 mod video_thumb_helper;
+/// The video thumbnail helper decodes on the GPU through Direct3D; on Linux it is not there, so its process never starts.
+#[cfg(not(windows))]
+mod video_thumb_helper {
+    pub const ARG: &str = "--thumb-helper";
+    pub fn is_arg(first: Option<&str>) -> bool {
+        first == Some(ARG)
+    }
+    pub fn run() -> i32 {
+        1
+    }
+}
 mod installer;
 mod open_rules_page;
 mod ops;
@@ -79,7 +109,16 @@ mod places;
 mod settings;
 mod settings_merge;
 mod shellless;
+#[cfg(windows)]
 pub mod shell;
+// On Linux rustyfiles is never the shell (no taskbar, desktop or switcher of its own).
+#[cfg(not(windows))]
+#[path = "shell_other.rs"]
+pub mod shell;
+#[cfg(windows)]
+mod snip;
+#[cfg(not(windows))]
+#[path = "snip_other.rs"]
 mod snip;
 mod sftp_ask;
 mod shell_view;
@@ -92,7 +131,16 @@ mod suggest;
 mod notices;
 mod settings_view;
 mod share;
+#[cfg(windows)]
 mod taskbar_preview;
+#[cfg(not(windows))]
+mod taskbar_preview {
+    /// The taskbar preview reads Windows' own taskbar; there is none to read on Linux.
+    pub fn open(cx: &mut gpui_kit::App) {
+        log::warn!("--bar-preview: not available on this system");
+        cx.quit();
+    }
+}
 mod update_splash;
 mod shelf_view;
 mod status_center;
@@ -329,7 +377,7 @@ fn delete_old_copies(root: &std::path::Path, keep: &[PathBuf]) {
 
 #[cfg(test)]
 mod dialog_copy_tests {
-    use std::os::windows::fs::OpenOptionsExt as _;
+    use crate::winext::fs::OpenOptionsExt as _;
 
     #[test]
     fn the_registered_copy_and_loaded_copies_survive_the_clean_up() {
@@ -381,7 +429,7 @@ struct FileLock(#[allow(dead_code)] Option<std::fs::File>);
 
 impl FileLock {
     fn take(path: &std::path::Path) -> FileLock {
-        use std::os::windows::fs::OpenOptionsExt as _;
+        use crate::winext::fs::OpenOptionsExt as _;
         for _ in 0..60 {
             if let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).share_mode(0).open(path) {
                 return FileLock(Some(f));
@@ -397,7 +445,7 @@ impl FileLock {
 /// picker fail (Snipping Tool crashed on Save as). Read and execute for ALL APPLICATION PACKAGES
 /// and ALL RESTRICTED APPLICATION PACKAGES, inherited by the files copied in after.
 fn grant_app_packages(dir: &std::path::Path) {
-    use std::os::windows::process::CommandExt;
+    use crate::winext::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let _ = std::process::Command::new("icacls")
         .arg(dir)
@@ -638,6 +686,7 @@ pub(crate) fn restart(cx: &mut App) {
 
 /// A restarted rustyfiles: waits (up to ten seconds) for the one that started it to end, so that it does not hand its start to
 /// that one as a second launch does.
+#[cfg(windows)]
 fn wait_for_the_old_one() {
     let Some(pid) = std::env::var(AFTER_EXIT_ENV).ok().and_then(|p| p.trim().parse::<u32>().ok()) else { return };
     // (not inherited by what this process starts)
@@ -650,6 +699,13 @@ fn wait_for_the_old_one() {
             let _ = windows::Win32::Foundation::CloseHandle(h);
         }
     }
+}
+#[cfg(not(windows))]
+fn wait_for_the_old_one() {
+    let Some(pid) = std::env::var(AFTER_EXIT_ENV).ok().and_then(|p| p.trim().parse::<u32>().ok()) else { return };
+    // (not inherited by what this process starts)
+    unsafe { std::env::remove_var(AFTER_EXIT_ENV) };
+    rf_win::single_instance::wait_for_process(pid);
 }
 
 /// The file a command line asks to be shown selected: Explorer's `/select,<file>` (or `-select,`, and `/select, <file>` with the path as

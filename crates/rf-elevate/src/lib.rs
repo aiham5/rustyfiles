@@ -20,6 +20,9 @@ pub mod wire;
 
 #[cfg(windows)]
 pub mod win;
+#[cfg(not(windows))]
+#[path = "win_other.rs"]
+pub mod win;
 
 /// The NTFS file table reader of rf-win, compiled in here from its file (not as a dependency on rf-win: that would bring its
 /// pictures, fonts and archives into a program that runs with administrator rights). Only std and rayon.
@@ -402,6 +405,7 @@ pub fn listable_folders(t: &mft::Table, listable: &mut dyn FnMut(u32) -> bool) -
     state.iter().map(|&s| s == 1).collect()
 }
 
+#[cfg(windows)]
 pub fn send_table<W: std::io::Write>(t: &mft::Table, letter: char, shown: &[bool], out: W) -> std::io::Result<()> {
     /// FILE_ATTRIBUTE_REPARSE_POINT
     const REPARSE: u32 = 0x400;
@@ -576,6 +580,7 @@ mod tests {
         assert!(listable_folders(&t, &mut |_| true).iter().all(|s| !s));
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_table_goes_out_as_the_names_disk_usage_counts() {
         let t = small_table();
@@ -668,6 +673,8 @@ mod tests {
         }
     }
 
+    // (Windows paths: drive letters and backslashes)
+    #[cfg(windows)]
     #[test]
     fn allowed_shortcut_path_checks_common_roots_strictly() {
         let roots = vec![

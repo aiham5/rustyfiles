@@ -188,6 +188,7 @@ mod tests {
     /// A Markdown document written as a PDF by our own writer is drawn by Windows' engine: the title is there as dark pixels on white,
     /// and the PDF's text pages come out as one picture each.
     #[test]
+    #[cfg_attr(not(windows), ignore = "uses a Windows-only decoder")]
     fn our_pdf_is_drawn_by_windows_and_split_into_page_pictures() {
         let dir = temp("pdf");
         let mut md = String::from("# Merhaba dünya ÇŞĞİ\n\n");
@@ -221,6 +222,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "uses a Windows-only decoder")]
     fn pictures_become_one_pdf_in_name_order_or_one_each() {
         let dir = temp("pics");
         let mut files = Vec::new();

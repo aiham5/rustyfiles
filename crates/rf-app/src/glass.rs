@@ -454,7 +454,7 @@ pub fn forget_window(hwnd: isize) {
     strips().remove(&hwnd);
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::{LensPhase, OVERLAP, SETTLE};
     use std::time::{Duration, Instant};
